@@ -1,21 +1,30 @@
 # Conda environment for Synphly (modular CASA 6.7.3.21, Python 3.12).
 #   conda env create -f environment.yml && conda activate synphly
-# CASA packages are pinned to the versions Synphly v0.6 was validated with; the comments give the tested versions of the others.
+# Based on the morphen environment (https://github.com/lucatelli/morphen), which runs Synphly as it is;
+# only the packages Synphly uses are kept. Synphly itself is not installed: run it from the repository
+# directory with `python -m synphly ...`.
 name: synphly
 channels:
   - conda-forge
 dependencies:
   - python=3.12
-  - numpy>=2.0          # tested: 2.5.2
-  - scipy               # tested: 1.17.0
-  - matplotlib          # tested: 3.10.8
-  - astropy             # tested: 7.2.0 (image display after imaging)
-  - pytest              # tested: 9.0.2
   - pip
   - pip:
-      - casatools==6.7.3.21
-      - casatasks==6.7.3.21
-      - casadata==2025.9.22
-      - casaconfig==1.4.0
-      - casaplotms==2.8.2      # optional: only needed for [plotting] plot_backend = "plotms"
-      - -e .
+    # casatools 6.7.6.x bundles libssl/libldap built against an OpenSSL whose
+    # symbols (EVP_md2, OPENSSL_3.0.1) the conda-forge libcrypto 3.6 doesn't
+    # provide, so `import casatools` fails. 6.7.3.21 is tested and works.
+    - casatools==6.7.3.21
+    - casatasks==6.7.3.21
+    - casadata
+    # optional: only needed for [plotting] plot_backend = "plotms"
+    - casaplotms
+    - protobuf==3.20.3
+    - numpy
+    - scipy
+    - matplotlib
+    - astropy
+    # optional: thumbnails in the run report (pillow) and the RAM check before visibility plots (psutil)
+    - pillow
+    - psutil
+    # optional: only to run the tests (pytest tests/)
+    - pytest
