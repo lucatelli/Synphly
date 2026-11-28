@@ -52,9 +52,20 @@ asdm_file = ""
 load_data = true
 # Only import the data and write listobs, then stop (legacy v0.5 switch; prefer `synphly prepare`).
 run_only_ms_info = false
-# Hanning smoothing of the imported data.
+# Hanning smoothing of the imported data. do_hanning = true forces it on; otherwise hanning_mode decides:
+# "auto" -> on at L and S band (strong narrow RFI rings across whole spws without it: 22A-426 S band, a spw went from
+# 25x the noise to the clean level), off above; "on" / "off" -> every band. The band is [calibrate] band, or guessed
+# from the frequency when empty.
 do_hanning = false
-# Run AOFlagger through a singularity container, and the container path.
+hanning_mode = "auto"
+# Spectral windows kept in the MS that is calibrated. "auto" -> leave out the spws that are ONLY in setup scans that the
+# intent flagging removes anyway (intents only SYSTEM_CONFIGURATION / UNSPECIFIED, or only CALIBRATE_POINTING when
+# [flagging] do_flag_pointing_scans), e.g. 22B-220: X-band spws 0,1 only in a setup scan. A spw with any other scan,
+# or a scan without intents (early EVLA), is kept; if every spw would go, none is left out. The kept spws are written
+# to <experiment_name>_sci[_hs].ms and renumbered from 0; the imported MS is not changed. "all" -> keep every spw (the
+# v0.7 behaviour). "2~65" or "2,3,10~20" -> keep exactly these spw ids of the imported MS.
+science_spws = "auto"
+# UNTESTED in Synphly (kept from v0.5): run AOFlagger through a singularity container, and the container path.
 use_singularity = false
 singularity_path = ""
 # Read MS metadata (fields, intents, spws). Leave true.
@@ -76,7 +87,10 @@ transfer = ""
 reference = ""
 # Optional explicit target -> phase calibrator mapping (names or IDs), e.g.
 #   phasecal_for_target = { NGC4278 = "J1221+2813", NGC3031 = "J0958+6533" }
-# Empty -> assigned automatically by time adjacency of the scans.
+# Several receiver bands with band switching: a table per band, e.g.
+#   phasecal_for_target = { "SN 2004C" = { L = "J1035+5628", S = "J1127+5650", C = "J1127+5650" } }
+# Empty -> assigned automatically by time adjacency of the scans (per band: the closest phase calibrator observed
+# in that band).
 phasecal_for_target = {}
 
 [flagging]
@@ -84,11 +98,12 @@ phasecal_for_target = {}
 do_flagging = true
 # Pre-flagging: autocorrelations, shadowing, quack, pointing scans and edge channels.
 do_pre_flagging = true
-# Run AOFlagger (natively, or via singularity if globals.use_singularity = true).
+# UNTESTED in Synphly (kept from v0.5): run AOFlagger (natively, or via singularity if
+# globals.use_singularity = true). A failure is logged and the run continues.
 use_aoflagger = false
 # Run flagdata mode='tfcrop' on the native (DATA column) visibilities.
 do_tfcrop_raw = true
-# AOFlagger singularity image and Lua strategy file.
+# AOFlagger (UNTESTED) singularity image and Lua strategy file.
 aoflagger_sif = "/singularity_containers/lofar_aoflagger_3.1.0.sif"
 aoflagger_strategy = "./aoflagger_strategies/jvla-default.lua"
 # Manual flag command file (one flagdata command per line, e.g. mode='manual' scan='1'). Empty = none.
@@ -117,12 +132,14 @@ quack_interval_endb = 1.0
 quack_extra_flux_beg = 0.0
 quack_extra_phase_beg = 0.0
 quack_extra_phase_endb = 0.0
-# Autoflagging of calibrated calibrator / science data: rflag | tfcrop | none,
-# on datacolumn corrected | residual | data (corrected or residual are good choices).
+# Autoflagging of calibrated calibrator / science data: rflag | tfcrop | none, on datacolumn
+# corrected | residual | data. Calibrators: "residual" (their models match the calibration; phase errors show up
+# in the residual). Science: "corrected" (default since v0.7; the targets have no model, MODEL_DATA is the 1 Jy
+# clearcal default, so "residual" means corrected - 1 Jy). As the EVLA pipeline (hifv_checkflag).
 cals_flag_mode_strategy = "rflag"
 cals_datacolumn_to_flag = "residual"
 science_flag_mode_strategy = "rflag"
-science_datacolumn_to_flag = "residual"
+science_datacolumn_to_flag = "corrected"
 # tfcrop/rflag parameters (see the CASA flagdata documentation).
 ntime = "scan"
 combinescans = false
@@ -134,6 +151,23 @@ rflag_timedevscale_cals = 4.0
 rflag_freqdevscale_cals = 4.0
 rflag_timedevscale_science = 4.0
 rflag_freqdevscale_science = 4.0
+# Flag extension after rflag/tfcrop (flagdata mode='extend', per scan, pre-existing flags included): a channel
+# is flagged for the whole scan when more than growtime % of its times are flagged, a time when more than
+# growfreq % of its channels are. On a bandpass calibrator observed in one long scan this can remove whole
+# antenna x spw, which the targets then lose too (see report_flag_cascade). growfreq applies to the channels that
+# are not flagged in every row (edge channels and manual masks do not count), so a masked spw is not wiped.
+growtime_cals = 80.0
+growfreq_cals = 80.0
+growtime_science = 80.0
+growfreq_science = 80.0
+# The same for the extension after the calibrator clip (clip_corrected_1) and after tfcrop on the raw data.
+growtime_clip = 75.0
+growfreq_clip = 75.0
+growtime_tfcrop_raw = 80.0
+growfreq_tfcrop_raw = 80.0
+# Warn (and list in run_report.md) when a step leaves an antenna x spw of the bandpass calibrator >= 95 % flagged:
+# the delay/bandpass has no solution for it in the next pass, and calflagstrict flags it on every target.
+report_flag_cascade = true
 maxnpieces = 5
 winsize = 5
 # Clip the corrected data of the calibrators outside [clipmin, clipmax] (Jy) after pass-1 calibration.
@@ -141,6 +175,24 @@ winsize = 5
 do_clip_data = true
 clipmin = 0.0
 clipmax = 50.0
+# Pre-calibration RFI census (step rfi_census, after intent_flagging): per spw and channel, persistent RFI on the
+# calibrators (6-sigma outliers in more than rfi_census_outlier_frac of the samples, in at least
+# rfi_census_persistence of the scans) and, for a noise-dominated target, a steady excess of its amplitude over the
+# bandpass calibrator (satellites; E > rfi_census_steady_excess). A spw is at risk when more than
+# rfi_census_risk_frac of its central (solve) channels are contaminated on the bandpass/flux calibrator; it is
+# hopeless when fewer than max(8, rfi_census_min_clean x nchan) channels are clean on the calibrators. RFI seen only
+# on the target is reported, never flagged. "report" (default) writes rfi_census/ and a run_report section with a
+# suggested mask (usable as manual_file) and changes no flags; "apply" flags the calibrator-contaminated channels of
+# the at-risk spws and the hopeless spws, nothing else; "off" skips the step.
+# rfi_census_max_rows: rows read per field and spw (evenly subsampled).
+rfi_census = "report"
+rfi_census_nsigma = 6.0
+rfi_census_outlier_frac = 0.05
+rfi_census_persistence = 0.5
+rfi_census_steady_excess = 2.0
+rfi_census_risk_frac = 0.25
+rfi_census_min_clean = 0.15
+rfi_census_max_rows = 40000
 
 [average]
 # Average the data after flagging (flagging is always done on the native data). Skipped if the
@@ -157,6 +209,31 @@ chan_out_avg = 32
 [calibrate]
 # Initial corrections (antenna positions, gain curve, opacity).
 do_initial_cal = true
+# Requantizer gain correction (gencal caltype='rq'), added to the initial corrections when true. Off by default:
+# it gave problems on many early-EVLA and some recent datasets, with equal or better products without it.
+do_rq_correction = false
+# Diagnostic of the requantizer (rq) and switched-power (swpow) gains, which are not applied (except rq with
+# do_rq_correction): their tables are made with gencal and the flux bias expected between the flux calibrator and
+# each phase calibrator, and between each phase calibrator and its targets, is logged per baseband
+# (calibration/syspower_diagnostic.json and run_report.md). A warning is issued when a bias exceeds
+# syspower_warn_frac (e.g. 23A-324, K band: rq 1.22-1.30 between 3C286 and J1638+5720).
+do_syspower_diagnostic = true
+syspower_warn_frac = 0.05
+# Phase-transfer diagnostic (read-only): each interior phase-calibrator scan is predicted from its neighbours'
+# scan-averaged phases, as a target is, and compared with its own short (all_solint_short_p) solutions. Gives the
+# residual phase between calibrator visits, the expected target coherence vs frequency and the spectral-index bias
+# it causes (plots/<i>_phase_transfer_*, calibration/<i>_phase_transfer.json, run_report.md); warns when the target
+# coherence at the top of the band is below 0.95 (consider self-calibration).
+do_phase_transfer_diagnostic = true
+# Path-consistent phase interpolation for the targets. applycal interpolates the phase calibrator's scan phases
+# linearly in time, each spw along the shortest arc. When the path change between two visits exceeds half a
+# wavelength in part of the band (19 mm at 8 GHz), the upper spws are interpolated the wrong way round and the
+# target gets a phase step inside the band. The change is fitted with one path per antenna and receiver band; when
+# solutions are aliased, the targets get a dense copy of the phase table (<..>_allcal_p_inf_.._pathinterp.tb) that
+# follows the right arc (a warning and a table in run_report.md list the visits and antennas). Antennas whose fit
+# is not unique (narrow fractional bandwidth) are left as they are. It does not remove the phase wander between
+# visits. false: plain per-spw interpolation of allcal_p_inf.
+do_phase_path_interp = true
 # Set the flux calibrator model (Perley-Butler 2017).
 do_setjy = true
 # Reference antenna: "None" -> chosen automatically by the fraction of good solutions;
@@ -164,7 +241,7 @@ do_setjy = true
 do_refant = true
 refant = "None"
 # VLA band letter of the flux model: L, S, C, X, U (= Ku), K, A (= Ka), Q.
-# Note: for Ka band use "A", for Ku band use "U". Empty -> guessed from the observing frequency.
+# Note: for Ka band use "A", for Ku band use "U". Empty -> per spw, from the spw name or frequency (several receivers in one MS: per band; v0.8).
 band = ""
 # Bandpass-calibrator solves: delay (K), phase (G p), amplitude+phase (G ap), bandpass (BP).
 # Solution intervals are CASA solints: "inf", "int", "<n>s", "<n>min", "<n>s,<n>ch".
@@ -188,25 +265,44 @@ ph_ap_applymode = "calflag"
 science_applymode = "calflagstrict"
 # bandpass fillgaps (channels).
 bp_fillgaps = 8
-# Pass 1: bandpass, gains, apply to the science targets (and split them, to check pass-1 quality),
-# with calibrated weights (calwt).
+# Pass 1: bandpass, gains, apply to the science targets (and split them, to check pass-1 quality).
+# calwt_1st / calwt_2nd: scale the weights by the gains in applycal. Off since v0.9.0 (v0.5.1: true / false):
+# without switched-power normalisation each spw keeps its raw amplitude scale, so calwt weights are wrong by its
+# square; the targets get noise weights from statwt (do_run_statwt).
 do_bandpass_1st_run = true
 do_gain_calibration_1st_run = true
 do_apply_science_1st_run = true
-calwt_1st = true
-# Pass 2 (after autoflagging the pass-1 corrected data). calwt_2nd = false: weights are calibrated only once.
+calwt_1st = false
+# fluxboot mode: solve the amplitude table applied to the targets (allcal_ap_inf_fb) once per phase-calibrator scan
+# (combine=''), interpolated linearly onto the targets, instead of once for the whole observation (combine='scan').
+# Follows gain/opacity drifts over long tracks (the EVLA pipeline solves 46 s amplitudes).
+all_ap_inf_per_scan = false
+# Pass 2 (after autoflagging the pass-1 corrected data).
 do_bandpass_2nd_run = true
 do_gain_calibration_2nd_run = true
 calwt_2nd = false
+# Before the pass-2 apply to the targets, restore their flags from before the pass-1 apply (target rows only).
+# Flags that came only from failed pass-1 solutions (applymode calflagstrict) are then not carried over where pass 2
+# has good solutions; nothing else flags the targets between the two applies.
+reset_target_flags_pass2 = true
 # Apply the final calibration to the science targets, then autoflag them.
 do_apply_science = true
 do_flag_science = true
-# statwt on the final calibrated data (may be unnecessary if calwt was applied).
-do_run_statwt = false
+# statwt on the split target MSs (pass-1 *_1 and final), after the science flagging. calwt alone does not give
+# noise weights for VLA data without switched-power normalisation (each spw keeps its raw amplitude scale).
+# The calibrated MS keeps its applycal weights: with false (and a fresh split) the targets keep those weights.
+do_run_statwt = true
 statwt_timebin = "12s"
-statwt_statalg = "chauvenet"
+# statalg: classic (default) lets residual RFI lower the weight of the bins it hits; chauvenet rejects outliers
+# before the variance and gives those bins a clean weight (GJ3323 S band: 38.6 against 44.8 uJy; v0.9.1).
+statwt_statalg = "classic"
 # Split the calibrated data per field; timebin_longer = timebin of the extra time-averaged copies.
 do_split = true
+# Several receiver bands in the calibrated MS (e.g. L+S+C): split each field per band, into
+# fields/<field>/<field>_<band>.calibrated[_1].ms (band letters L S C X U=Ku K A=Ka Q; spws renumbered from 0 in
+# each). A field without data in a band gets no split for it. false -> one MS per field with all spws (v0.7).
+# A single-band MS is not affected.
+split_per_band = true
 timebin_longer = "6s"
 # Not used for now.
 timebin = "6s"
@@ -220,11 +316,94 @@ fitorder = "auto"
 fitorder_bw_threshold = 0.05
 # fluxscale incremental mode. false (v0.5): the fluxscale table replaces the ap gains when applied.
 incremental = false
+# How the bootstrapped flux scale reaches the phase calibrators and targets.
+#  "fluxboot" (default): fit log S vs log nu to the per-spw fluxscale fluxes (synphly.calib.spectral), set
+#     that spectrum as the model of the secondary calibrators (setjy manual), re-solve the amplitude gains
+#     against it with the short phases as prior, and apply those (no fluxscale table), as EVLA
+#     hifv_fluxboot/finalcals and e-MERLIN. Applied: calibrators p_short + ap_short_fb, targets
+#     p_inf + ap_inf_fb.
+#  "fluxscale_table" (v0.5): the per-spw fluxscale table derived from all_solint_inf_ap is applied.
+#     Per-spw scatter of the fluxscale fluxes shows up as spw/baseband steps in the corrected data, and at
+#     high frequencies the flux scale can be biased by phase decorrelation (x2-3 at K band on 23A-324).
+spectrum_mode = "fluxboot"
+# fluxboot only: the fluxscale result that is fitted: "short" (all_solint_short_ap) or "inf"
+# (all_solint_inf_ap, combine=scan; can be biased by phase decorrelation at high frequencies).
+fluxboot_source = "short"
+# fluxboot only: order of the log S - log nu polynomial. "auto" -> the lowest order that no higher order (up to
+# fluxboot_max_order) beats by more than 10 in BIC, so a peaked spectrum gets order 2-3 even when order 1 does not help;
+# "hifv" -> the NRAO pipeline fractional-bandwidth heuristic; or "0".."3".
+fluxboot_fitorder = "auto"
+fluxboot_max_order = 3
+# fluxboot only: outlier spws are clipped at fluxboot_clip_sigma (MAD-scaled); fractional error added in
+# quadrature to the fluxscale errors; spws with flux/error below fluxboot_min_snr are not fitted.
+fluxboot_clip_sigma = 3.0
+fluxboot_frac_err_floor = 0.01
+fluxboot_min_snr = 3.0
+# fluxboot only: leave a spw out of the fit when its deviation from the fit without it (> fluxboot_tsys_frac) is
+# matched by the Tsys excess of the phase calibrator over the flux calibrator in that spw, from the switched-power
+# diagnostic (opposite sign, size within 50 %). E.g. geostationary satellites raising Tsys near the Clarke belt
+# (22A-426 S band, J2246-1206 spw 15: -11 % measured, +12.5 % Tsys). Needs [calibrate] do_syspower_diagnostic.
+fluxboot_tsys_exclusion = true
+fluxboot_tsys_frac = 0.05
+# fluxboot only, several receiver bands in one MS (e.g. L+S+C+X): "joint" -> one smooth spectrum over all bands
+# (continuous model and target SED; each band is also fitted alone as a check, and a band more than
+# fluxboot_band_tolerance off the joint model gets its own model); "per_band" -> one fit and one model per band.
+# A single-band MS is not affected.
+fluxboot_band_mode = "joint"
+# fluxboot_band_mode = "joint": a band whose median residual against the joint model exceeds this fraction gets its
+# own model, and the joint model is refitted without it (22A-426, J2246-1206: L band -18 %)
+fluxboot_band_tolerance = 0.05
+# fluxboot: also try the outlier clipping at the lower orders (from a power law up) and keep a lower order's
+# clipping when its fit has less than half the median |residual| over all spws. A high order can bend onto a group
+# of RFI spws and clip nothing (22A-426: L-band spws 2-4 and 9; S-band spw 15). false -> the v0.7 clipping.
+fluxboot_robust_clip = true
+# fluxboot: atmospheric opacity term. A calibrator at another airmass than the flux calibrator carries the opacity the
+# weather model missed: exp(-x tau dAM), the 22 GHz water line at K band (23A-324 UGC05101 / J0921+6215, dAM 0.87:
+# a cubic followed it and the target spectral index came out ~0.15 steeper). "auto" fits S(nu) exp(-beta tau) and
+# sets S(nu) as the model when the term is significant (BIC), physical (x = beta/dAM in (-0.5, 3]) and tau varies
+# across the band (K/Ka/Q); "off" -> the v0.8 fit. The BIC-selected order gives the conservative beta;
+# fluxboot_fitorder = "1" (power law + term) gives the largest.
+fluxboot_opacity_term = "auto"
+# minimum |airmass(calibrator) - airmass(flux calibrator)| for the opacity term
+fluxboot_opacity_min_dairmass = 0.2
 
 [imaging]
-# Basic tclean imaging with auto-multithresh masking (EXPERIMENTAL). parallel = true only under mpicasa.
+# Images of the split target MSs (one per target and receiver band) + a radio map of each
+# (<wd>/plots/imaging/*_map.png). Needs the split step.
 do_imaging = false
-imager = "tclean"
+# wsclean (default; an external program) | tclean (mtmfs, nterms 2, auto-multithresh)
+imager = "wsclean"
+# Where WSClean comes from. "auto": wsclean_sif, then a native `wsclean` on the PATH, then a container image in
+# $SYNPHLY_WSCLEAN_SIF, $SYNPHLY_CONTAINER_DIR or ~/.synphly/containers; if there is none, the image (~1.6 GB) is
+# downloaded once into ~/.synphly/containers (SYNPHLY_AUTO_FETCH=0 turns that off). "container" / "native" force one.
+wsclean_install = "auto"
+# path of a WSClean Singularity/Apptainer image (empty: searched as above)
+wsclean_sif = ""
+# download URL of the container image (empty: the registered one, see synphly/wsclean.py)
+wsclean_container_url = ""
+# directory for the WSClean temporary files (empty: next to the images); fast local disk helps
+wsclean_temp_dir = ""
+# extra WSClean arguments, appended to the command (do not repeat the ones synphly sets)
+wsclean_extra_args = ""
+# Geometry: field of view = fov_pb_factor x primary-beam FWHM (1.02 lambda/D at the mean frequency); cell =
+# (lambda/B_max) / pix_per_beam. Above max_imsize pixels the cell is coarsened to cover the same field (fewer
+# pixels per beam; no uv-taper).
+fov_pb_factor = 1.0
+pix_per_beam = 5.0
+max_imsize = 10240
+# Briggs robust; clean iterations; MFS sub-bands (WSClean -channels-out, -fit-spectral-pol min(3, n))
+robust = 0.5
+niter = 100000
+nchan_out = 4
+multiscale = true
+# WSClean -auto-mask / -auto-threshold (in sigma)
+nsigma_automask = 4.0
+nsigma_autothreshold = 2.0
+# primary-beam correction (WSClean -apply-primary-beam; tclean pbcor). Not applied at P band.
+apply_primary_beam = true
+# WSClean threads (0 = all cores)
+threads = 0
+# tclean only: parallel = true only under mpicasa
 parallel = false
 
 [plotting]
@@ -233,6 +412,23 @@ plot_backend = "python"
 plot_caltables = true
 plot_visibilities = true
 plot_flag_stats = true
+# Diagnostic figure per phase calibrator and pass (plots/<i>_bootstrap_breakdown_<name>_<id>.{pdf,png}): the per-spw
+# bootstrapped flux (from the allcal_ap_short gains that fluxscale uses) per antenna and per scan, with the slope
+# inside each baseband. A feature common to all antennas and scans is in the sky or common to the system; one
+# from a subset is instrumental. Reads the gain table only; nothing is solved.
+plot_bootstrap_breakdown = true
+# Fraction of the available RAM used per data chunk by the visibility plots, in (0, 1]. Larger = faster,
+# more memory. Plotting only; no effect on the calibration.
+mem_fraction = 0.5
+
+[report]
+# Run report in the working directory: run_report.json always, plus "html" (run_report.html: overview, warnings,
+# tables and plot galleries; open it in a browser) | "markdown" (run_report.md) | "both".
+format = "html"
+# small copies of the plots (plots/.thumbs) so the HTML galleries load fast
+thumbnails = true
+# rewrite the report after every step: open run_report.html to follow a running pipeline (it reloads every minute)
+refresh_each_step = true
 
 [pipeline]
 # Calibration table reuse: auto (reuse only if the recorded inputs match) | always (any existing table
