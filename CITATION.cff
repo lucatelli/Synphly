@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use Synphly in your work, please cite it using the metadata below."
+type: software
+title: "Synphly: a CASA pipeline for calibration and imaging of VLA/EVLA data"
+abstract: >-
+  Synphly is a CASA pipeline for standard calibration, plotting and basic
+  imaging of radio interferometric data from the VLA. It was written to
+  calibrate early EVLA observations, where the official VLA pipeline fails,
+  and can in principle be used for any VLA observation. It runs on modular
+  CASA (casatools and casatasks) in a standard Python environment, with one
+  TOML configuration file per observation.
+authors:
+  - family-names: Lucatelli
+    given-names: Geferson
+    orcid: "https://orcid.org/0000-0002-2410-1776"
+    affiliation: "Instituto de Astrofísica de Andalucía (IAA-CSIC)"
+  - family-names: Wandia
+    given-names: Kelvin
+    orcid: "https://orcid.org/0000-0003-4338-2611"
+    affiliation: "Jodrell Bank Centre for Astrophysics, The University of Manchester"
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24088378
+    description: "Concept DOI: resolves to the latest Synphly version on Zenodo"
+doi: 10.5281/zenodo.24088378
+repository-code: "https://github.com/lucatelli/Synphly"
+license: GPL-3.0-only
+keywords:
+  - radio astronomy
+  - radio interferometry
+  - calibration
+  - pipeline
+  - CASA
+  - VLA
+  - EVLA
