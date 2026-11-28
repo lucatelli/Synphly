@@ -34,6 +34,8 @@ from datetime import datetime
 
 import numpy as np
 
+from . import flagmap
+
 log = logging.getLogger(__name__)
 
 SIDECAR_SUFFIX = '.synphly.json'
@@ -310,6 +312,7 @@ def check_solutions(ctx, rec: CalTable, expected_fields: str = '') -> dict:
     if good == 0:
         raise CalTableError(f"Calibration table {rec.path} has no unflagged solutions "
                             f"({tot} solutions, all flagged; fields {rec.fields}).")
+    _warn_fully_flagged_spws(ctx, rec)
     expected = [t.strip() for t in str(expected_fields).split(',') if t.strip().isdigit()]
     for fid in expected:
         if counts.get(fid, {}).get('unflagged', 0) == 0:
@@ -319,3 +322,93 @@ def check_solutions(ctx, rec: CalTable, expected_fields: str = '') -> dict:
             if msg not in ctx.warnings:
                 ctx.warnings.append(msg)
     return counts
+
+
+def spw_solution_counts(path: str) -> dict:
+    """spw ID -> {'unflagged': n, 'total': n} over the FLAG elements of a caltable."""
+    from ..casa import open_table
+    with open_table(path) as tb:
+        spws = np.asarray(tb.getcol('SPECTRAL_WINDOW_ID'))
+        flags, fixed = _read_flags(tb)
+    out = {}
+    if fixed:
+        f = flags[0]
+        for s in np.unique(spws):
+            sel = f[..., spws == s]
+            out[int(s)] = {'unflagged': int(sel.size - np.count_nonzero(sel)), 'total': int(sel.size)}
+    else:
+        for s, f in zip(spws, flags):
+            d = out.setdefault(int(s), {'unflagged': 0, 'total': 0})
+            d['total'] += int(np.size(f))
+            d['unflagged'] += int(np.size(f) - np.count_nonzero(f))
+    return out
+
+
+def _warn_fully_flagged_spws(ctx, rec: CalTable) -> list:
+    """
+    Warn (log + ctx.warnings) about spws that have rows in the table but no unflagged solution, while other
+    spws do. Typical cause: the reference antenna is flagged/dead there and refantmode='strict' flagged every
+    antenna. Returns the list of such spws.
+    """
+    try:
+        counts = spw_solution_counts(rec.path)
+    except Exception as e:  # noqa: BLE001 - diagnostic only, never fail a solve on it
+        log.debug(f"Per-spw solution count of {rec.path} skipped: {e}")
+        return []
+    dead = sorted(s for s, c in counts.items() if c['total'] and c['unflagged'] == 0)
+    if dead and len(dead) < len(counts):
+        msg = (f"Calibration table {rec.name}: spw {flagmap.spw_ranges(dead)} have no unflagged solutions "
+               f"(refant flagged there with refantmode='strict'?); their data will be flagged by applycal.")
+        log.warning(msg)
+        if msg not in ctx.warnings:
+            ctx.warnings.append(msg)
+    return dead
+
+
+def delay_scatter_outliers(path: str, factor: float = 10.0, floor_ns: float = 5.0) -> list:
+    """
+    Per (spw, polarization) robust scatter (MAD) of the unflagged delays of a K table across antennas.
+    Returns [(spw, corr, mad_ns), ...] whose MAD exceeds ``factor`` x the median MAD of all (spw, corr) and
+    ``floor_ns``. A dead polarization of the reference antenna gives random delays (hundreds of ns) to all
+    antennas in its spws, which this catches.
+    """
+    from ..casa import open_table
+    with open_table(path) as tb:
+        spws = np.asarray(tb.getcol('SPECTRAL_WINDOW_ID'))
+        fp = np.asarray(tb.getcol('FPARAM'))[:, 0, :]
+        fl = np.asarray(tb.getcol('FLAG'))[:, 0, :]
+    mads = {}
+    for s in np.unique(spws):
+        m = spws == s
+        for c in range(fp.shape[0]):
+            v = fp[c, m][~fl[c, m]]
+            v = v[v != 0.0]                     # the refant is 0 by construction
+            if v.size >= 3:
+                mads[(int(s), c)] = float(np.median(np.abs(v - np.median(v))))
+    if not mads:
+        return []
+    ref = float(np.median(list(mads.values())))
+    thr = max(factor * ref, floor_ns)
+    return [(s, c, m) for (s, c), m in sorted(mads.items()) if m > thr]
+
+
+def check_delays(ctx, path: str) -> list:
+    """Log + ctx.warnings for delay_scatter_outliers of a K table; returns the outliers."""
+    try:
+        out = delay_scatter_outliers(path)
+    except Exception as e:  # noqa: BLE001 - diagnostic only
+        log.warning(f"Delay check of {path} failed: {e}")
+        return []
+    if out:
+        by_corr = {}
+        for s, c, _ in out:
+            by_corr.setdefault(c, []).append(s)
+        worst = max(m for _, _, m in out)
+        parts = '; '.join(f"pol {c}: spw {flagmap.spw_ranges(v)}" for c, v in sorted(by_corr.items()))
+        msg = (f"Delay table {os.path.basename(path)}: delays scatter wildly across antennas ({parts}; MAD up to "
+               f"{worst:.0f} ns). Usually the refant has no signal in that polarization/baseband; check the "
+               f"refant ranking and flag the dead data.")
+        log.warning(msg)
+        if msg not in ctx.warnings:
+            ctx.warnings.append(msg)
+    return out

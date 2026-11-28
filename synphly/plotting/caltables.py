@@ -665,7 +665,8 @@ def _plotms_plot(table, out_dir, table_type, xaxis, yaxis, fields, antenna='', s
         return [plotfile]
     out = []
     for FIELD in fields:
-        plotfile = f"{out_dir}/{table_type}_{xaxis}_{yaxis}_field_{FIELD}_ant_{antenna}_spw_{spw}.jpg"
+        plotfile = (f"{out_dir}/{table_type}_{xaxis}_{yaxis}_field_{str(FIELD).replace('/', '_')}"
+                    f"_ant_{antenna}_spw_{spw}.jpg")
         plotms(vis=table, xaxis=xaxis, yaxis=yaxis, field=FIELD,
                gridcols=1, gridrows=1, coloraxis='spw', antenna=antenna, spw=spw,
                plotrange=plotrange, width=2000, height=800, showgui=False,
@@ -732,10 +733,11 @@ def calibration_table_plot(table, plots_dir, stage='calibration', table_type='',
                     log.warning("No solutions for field(s) %s in %s", sel, table)
                     continue
                 dd = _subset(d, mask)
+            file_label = str(label).replace('/', '_')        # no sub-directory for 'NGC6670A/B'
             main = os.path.join(out_dir,
-                                f"{table_type}_{xaxis}_{yaxis}_field_{label}_ant__spw_.jpg")
+                                f"{table_type}_{xaxis}_{yaxis}_field_{file_label}_ant__spw_.jpg")
 
-            def extra(variant, _label=label):
+            def extra(variant, _label=file_label):
                 return os.path.join(out_dir,
                                     f"{table_type}_{xaxis}_{yaxis}_{variant}_field_{_label}.jpg")
 

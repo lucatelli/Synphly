@@ -162,60 +162,72 @@ def set_flux_calibrator_model(ctx, vis, flux_density='', model_image='', spix=No
     spws_freq = spw_mean_freqs(vis)
     mean_freq = np.nanmean(spws_freq) * 1e-9
 
-    freq_ranges = {
-        (1, 2): "L",
-        (2, 4): "S",
-        (4, 8): "C",
-        (8, 12): "X",
-        (12, 18): "U",  # U is the Ku band.
-        (18, 26.5): "K",
-        (26.5, 40): "A",  # A is the Ka band
-        (40, 50): "Q",
-    }
-
-    if band == '':
-        for range_, band in freq_ranges.items():
-            if mean_freq >= range_[0] and mean_freq <= range_[1]:
-                log.info(f"Observations done in band: {band}")
-                log.info(f"Will use model {model}_{band}.im for absolute flux calibration")
-                model = model + f'_{band}.im'
+    # One model per receiver band (several bands in one MS: v0.8). [calibrate] band forces one band for all spws;
+    # empty -> the band of every spw (synphly.bands; one band for a single-receiver MS).
+    from ..bands import bands_from_spws, spw_names, spw_selection
+    if band:
+        bands = {band: list(range(len(spws_freq)))}
     else:
-        log.info(f"Observations done in band: {band}")
-        log.info(f"Will use model {model}_{band}.im for absolute flux calibration")
-        model = model + f'_{band}.im'
+        bands = bands_from_spws(spw_names(vis), spws_freq)
+    multi = len(bands) > 1
+    if multi:
+        log.info(f"Several receiver bands in the MS: {', '.join(f'{b} ({len(s)} spws)' for b, s in bands.items())}; "
+                 f"one flux-calibrator model per band.")
 
-    if model not in available_models:
-        log.warning(f"Model {model} not available for band {band}.")
-        log.warning("Will use set flux density to [1,0,0,0] for absolute flux "
-                    "calibration, which may be wrong. Please, provide the flux density "
-                    "using the arguments fluxdensity=[I,Q,U,V] and standard='manual' in setjy.")
-        flux_density = [1.0, 0.0, 0.0, 0.0]
     flux_density_data = None
+    for b, spws_b in bands.items():
+        spw_sel = spw_selection(spws_b) if multi else ''
+        model_b = model + f'_{b}.im'
+        log.info(f"Observations done in band: {b}")
+        log.info(f"Will use model {model_b} for absolute flux calibration")
+        fd_b = flux_density
+        if model_b not in available_models:
+            log.warning(f"Model {model_b} not available for band {b}.")
+            log.warning("Will use set flux density to [1,0,0,0] for absolute flux "
+                        "calibration, which may be wrong. Please, provide the flux density "
+                        "using the arguments fluxdensity=[I,Q,U,V] and standard='manual' in setjy.")
+            fd_b = [1.0, 0.0, 0.0, 0.0]
+        f_b = (np.nanmean(spws_freq[spws_b]) * 1e-9) if multi else mean_freq
 
-    if flux_density == '':
-        log.info(f"Performing absolute flux calibration using {model}")
-        flux_density_data = setjy(vis=vis, field=flux_calibrator,
-                                  spw='', model=model, scalebychan=True,
-                                  standard='Perley-Butler 2017', listmodels=False,
-                                  usescratch=True)
-    else:
-        # Should be properly implemented. Used when the flux density must be set explicitly (no model
-        # available), or when a model image is given for the flux calibrator.
-        if model_image != '':
+        if fd_b == '':
+            log.info(f"Performing absolute flux calibration using {model_b}")
+            res = setjy(vis=vis, field=flux_calibrator,
+                        spw=spw_sel, model=model_b, scalebychan=True,
+                        standard='Perley-Butler 2017', listmodels=False,
+                        usescratch=True)
+        elif model_image != '':
+            # Should be properly implemented. Used when the flux density must be set explicitly (no model
+            # available), or when a model image is given for the flux calibrator.
             log.warning(f"Using provided model image {model_image} for flux calibrator"
-                        f" {flux_calibrator_name} at {band} band.")
-            flux_density_data = setjy(vis=vis, field=flux_calibrator,
-                                      spw='', model=model_image, scalebychan=True,
-                                      standard='Perley-Butler 2017', listmodels=False,
-                                      usescratch=True)
+                        f" {flux_calibrator_name} at {b} band.")
+            res = setjy(vis=vis, field=flux_calibrator,
+                        spw=spw_sel, model=model_image, scalebychan=True,
+                        standard='Perley-Butler 2017', listmodels=False,
+                        usescratch=True)
         else:
             # v0.5 used the global vis_for_cal here; main.py always passed vis=vis_for_cal.
-            flux_density_data = setjy(vis=vis, field=flux_calibrator,
-                                      spw='', scalebychan=True,
-                                      standard='manual', fluxdensity=flux_density,
-                                      reffreq=f'{mean_freq}GHz', spix=spix,
-                                      listmodels=False, usescratch=True)
+            res = setjy(vis=vis, field=flux_calibrator,
+                        spw=spw_sel, scalebychan=True,
+                        standard='manual', fluxdensity=fd_b,
+                        reffreq=f'{f_b}GHz', spix=spix,
+                        listmodels=False, usescratch=True)
+        flux_density_data = _merge_setjy(flux_density_data, res)
     return flux_density_data, spws_freq
+
+
+def _merge_setjy(acc, res):
+    """Merge the setjy results of several spw selections (per field: per-spw entries)."""
+    if acc is None or not isinstance(acc, dict):
+        return res
+    if not isinstance(res, dict):
+        return acc
+    out = dict(acc)
+    for k, v in res.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = {**out[k], **v}
+        else:
+            out.setdefault(k, v)
+    return out
 
 
 def _as_arrays(obj):
@@ -237,17 +249,24 @@ def restore_models_after_clearcal(ctx, vis, i):
     (3C286 is ~2.45 Jy at K band). A fresh run never takes that branch. To make a re-run reproduce a fresh run:
       - pass 1: the flux calibrator gets its setjy model again (the other calibrators stay at 1 Jy);
       - pass i > 1: additionally, the calibrators get the bootstrapped setjy(standard='fluxscale') models of
-        pass i-1, which is what a fresh run has when it reaches bandpass pass i.
+        pass i-1 (in fluxboot mode: the fitted setjy(standard='manual') spectra of pass i-1), which is what a
+        fresh run has when it reaches bandpass pass i.
     """
     c = ctx.cfg.calibrate
     log.info("clearcal reset MODEL_DATA to 1 Jy for every field; re-establishing the calibrator models of a "
              f"fresh run at bandpass pass {i}.")
     set_flux_calibrator_model(ctx, vis, flux_density='', model_image='', band=c.band)
     if int(i) > 1:
-        prev = (ctx.fluxes.get(str(int(i) - 1)) or {}).get('fluxscale')
+        prev_state = ctx.fluxes.get(str(int(i) - 1)) or {}
+        prev = prev_state.get('fluxscale')
+        if prev_state.get('fluxboot'):
+            # fluxboot mode: the previous pass set the fitted spectra (setjy manual)
+            from .fluxboot import set_fluxboot_models
+            set_fluxboot_models(vis, prev_state['fluxboot']['models'])
+            return
         if not prev:
-            raise RuntimeError(f"Cannot re-run bandpass pass {i}: the fluxscale result of pass {int(i) - 1} is not "
-                               "in the run state. Re-run from the previous gain step (synphly run --from "
-                               f"gains_{int(i) - 1}).")
+            raise RuntimeError(f"Cannot re-run bandpass pass {i}: the fluxscale (or fluxboot) result of pass "
+                               f"{int(i) - 1} is not in the run state. Re-run from the previous gain step "
+                               f"(synphly run --from gains_{int(i) - 1}).")
         setjy(vis=vis, field=ctx.calibrators_all, scalebychan=True, standard='fluxscale', usescratch=True,
               fluxdict=_as_arrays(prev))

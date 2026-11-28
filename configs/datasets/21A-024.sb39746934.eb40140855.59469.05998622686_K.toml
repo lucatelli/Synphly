@@ -13,3 +13,15 @@ asdm_file = "/media/sagauga/galnet/Sy_v6_test/21A-024.sb39746934.eb40140855.5946
 
 [calibrate]
 band = "K"
+# v0.5.1 value (the v0.8 default is true); kept so this config reproduces the v0.5.1 config.ini
+do_run_statwt = false
+calwt_1st = true                        # v0.5.1 value (the v0.9.0 default is false)
+statwt_statalg = "chauvenet"            # v0.5.1 value (the v0.9.1 default is classic)
+
+[flagging]
+# v0.5.1 value (the v0.7 default is "corrected"); kept so this config reproduces the v0.5.1 config.ini
+science_datacolumn_to_flag = "residual"
+
+[imaging]
+# v0.5.1 value (the alpha default is "wsclean"); kept so this config reproduces the v0.5.1 config.ini
+imager = "tclean"

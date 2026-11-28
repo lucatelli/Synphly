@@ -323,6 +323,10 @@ def _iter_spw_chunks(vis, dd_ids, chunk_rows, request_cols, field_ids=None):
         for dd_id in dd_ids:
             ms_tool.selectinit(reset=True)
             ms_tool.selecttaql(f'DATA_DESC_ID=={dd_id}{field_taql}')
+            if ms_tool.nrow(True) == 0:
+                # field not observed in this spw (band-switched multi-band MS: a phase calibrator per band);
+                # iterinit would raise 'zero selected rows' and lose the whole plot
+                continue
             ms_tool.selectinit(datadescid=int(dd_id))   # shape only, no reset
             ms_tool.iterinit(maxrows=int(chunk_rows))
             more = ms_tool.iterorigin()
@@ -845,8 +849,11 @@ def make_plots_stages_py(vis, stage='after', kind='',
         log.info("  Plotting field '%s' (FIELD_ID=%s) stage=%s kind=%s",
                  field_str, field_ids, stage, kind)
 
+        # a '/' in a field name (e.g. 'NGC6670A/B') would make a sub-directory
+        file_field = field_str.replace('/', '_')
+
         def _pf(subdir, prefix, label=col_label):
-            name = f"{prefix}_{label}_field_{field_str}_{kind}.jpg"
+            name = f"{prefix}_{label}_field_{file_field}_{kind}.jpg"
             return os.path.join(stage_dir, subdir, name) if subdir \
                 else os.path.join(stage_dir, name)
 
@@ -918,7 +925,7 @@ def make_plots_stages_py(vis, stage='after', kind='',
         # ----- opt-in: uv coverage ------------------------------------------
         if plot_all_uv:
             pf = os.path.join(stage_dir, 'uv_coverage',
-                              f"uvwave_field_{field_str}_{kind}.jpg")
+                              f"uvwave_field_{file_field}_{kind}.jpg")
             if _need(pf):
                 _safe('uv-coverage', plot_uvwave, vis, pf, field_ids=field_ids,
                       title=f"field {field_str}", mem_fraction=mem_fraction,

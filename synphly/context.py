@@ -15,7 +15,7 @@ from typing import Optional
 from .config import Config
 
 STATE_FILENAME = 'synphly_state.json'
-_RUNTIME_ONLY = ('flag_data_steps', 'current_step', 'force_steps')
+_RUNTIME_ONLY = ('flag_data_steps', 'current_step', 'force_steps', 'split_mss')
 
 
 def jsonable(obj):
@@ -56,7 +56,8 @@ class Context:
 
     # measurement sets
     vis: str = ''                 # <wd>/<experiment>.ms (as imported)
-    vis_for_cal: str = ''         # the MS being calibrated (raw / hanning / .avg.ms)
+    vis_for_cal: str = ''         # the MS being calibrated (raw / _sci / hanning / .avg.ms)
+    spw_selection: dict = field(default_factory=dict)   # synphly.spwselect.SpwSelection.to_dict() (load_data)
 
     # field roles (comma-separated selection strings, as passed to CASA `field=`)
     flux_calibrator: str = ''
@@ -70,11 +71,17 @@ class Context:
     target_fields_arr: list = field(default_factory=list)
     # target field selection -> phase calibrator field selection (filled from the FieldModel)
     phasecal_for_target: dict = field(default_factory=dict)
+    # target -> {receiver band: phase calibrator} (band switching: L may use another calibrator than S/C)
+    phasecal_for_target_band: dict = field(default_factory=dict)
     field_model: Optional[dict] = None   # FieldModel.to_dict()
 
     # calibration products
     init_tables: list = field(default_factory=list)
     init_tables_dict: dict = field(default_factory=dict)
+    syspower_diag: dict = field(default_factory=dict)   # rq/swpow flux-bias diagnostic (initial_corrections)
+    flag_cascade: dict = field(default_factory=dict)    # bandpass-calibrator antenna x spw losses (flagcascade.py)
+    phase_transfer: dict = field(default_factory=dict)  # pass -> field -> target decorrelation estimate
+    phase_path: dict = field(default_factory=dict)      # pass -> {'table', 'events'}: aliased phase interpolation
     ref_antenna: str = ''
     ref_antenna_list: list = field(default_factory=list)
     # apply lists per iteration, e.g. apply_lists['1'] = {'bp_self': {...}, 'transfer': {...}, ...}
@@ -85,12 +92,18 @@ class Context:
     bp_tables: dict = field(default_factory=dict)       # gain_tables_BP_dict (bp_K, bp_p, ...)
     gain_tables: dict = field(default_factory=dict)     # gain_tables_phases_dict (+ apply helper lists)
     fluxes: dict = field(default_factory=dict)          # iteration -> fluxscale result (JSON-safe)
+    rfi_census: dict = field(default_factory=dict)       # pre-calibration RFI census (rficensus.py)
+    split_mss: dict = field(default_factory=dict)       # split iter -> [[field_id, outputvis]] (statwt; run only)
+    images: list = field(default_factory=list)          # imaging step: one record per image (steps/imaging.py)
 
     # bookkeeping
     flag_data_steps: dict = field(default_factory=dict)   # step -> flagdata summary (not persisted)
     flag_fractions: dict = field(default_factory=dict)    # step -> {field: fraction} (persisted)
     steps: dict = field(default_factory=dict)             # step name -> {'status', 'start', 'end', ...}
     warnings: list = field(default_factory=list)
+    # WARNING and above of the synphly log, with the step that logged them (synphly.logs.ContextEventHandler)
+    events: list = field(default_factory=list)
+    events_dropped: int = 0
     # run-time only (not persisted): the step being run, and the steps whose tables must be recomputed
     # (``synphly run --force``; 'all' = every step) -> synphly.calib.tables.reuse_mode
     current_step: str = ''

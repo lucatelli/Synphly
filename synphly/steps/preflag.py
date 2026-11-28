@@ -93,11 +93,12 @@ def tfcrop_raw(ctx, vis, field):
              action='apply', flagbackup=False, savepars=True
              )
 
-    flagdata(vis=vis, mode='extend', field=field, spw='', display='report',
-             growaround=True, flagnearfreq=False, flagneartime=False,
-             ntime=cfg.ntime,
-             action='apply', datacolumn='data', combinescans=False, flagbackup=False,
-             growtime=80.0, growfreq=80.0, extendpols=True)
+    from .autoflag import extend_masked
+    extend_masked(vis, field, cfg.growtime_tfcrop_raw, cfg.growfreq_tfcrop_raw, display='report',
+                  growaround=True, flagnearfreq=False, flagneartime=False,
+                  ntime=cfg.ntime,
+                  action='apply', datacolumn='data', combinescans=False, flagbackup=False,
+                  extendpols=True)
 
     summary_after_tfcrop = flagdata(vis=vis, mode='summary')
     record_flags(ctx, 'tfcrop_raw', summary_after_tfcrop)
@@ -148,6 +149,13 @@ def is_null_selection(exc: Exception) -> bool:
     """True for CASA's 'MSSelectionNullSelection : The selected table has zero rows.' (nothing to flag)."""
     msg = str(exc)
     return 'NullSelection' in msg or 'zero rows' in msg
+
+
+def is_missing_intent(exc: Exception) -> bool:
+    """True when an ``intent=`` selection matches no scan, or matches only rows that are not there: CASA reports
+    'No match found for state expression' when the intent is absent from the STATE table (e.g. a split MS without
+    SYSTEM_CONFIGURATION scans), and MSSelectionNullSelection when it is present but selects no rows."""
+    return is_null_selection(exc) or 'No match found for state expression' in str(exc)
 
 
 def _null_selection_or_raise(exc, what):
@@ -310,10 +318,10 @@ def pre_flagging(ctx, vis):
             log.info(f'  ++==>> Flagging {what} scans')
             _flag_intent(vis, intent, reason)
         except Exception as e:
-            if not is_null_selection(e):
+            if not is_missing_intent(e):
                 log.error(f'--==>> Flagging the {what} scans failed: {e}')
                 raise
-            log.info(f'--==>> No {what} scans found ({e}). Going to skip.')
+            log.info(f'--==>> No {what} scans in this MS (intent={intent!r}); skipped.')
 
     # Not done (dangerous): flagging intent='*CONFIG*'. Some older observations have config scans
     # attached to targets or calibrators. Check the data before enabling this.
@@ -343,8 +351,8 @@ def intent_flagging(ctx, vis):
 
     Runs right before initial_corrections, whatever the flagging switches, so that an ``.avg.ms`` re-made from
     an MS that never had pre-flagging still has these scans flagged. Idempotent: when pre-flagging ran before
-    averaging, nothing changes. A selection without rows (CASA MSSelectionNullSelection) is normal and logged
-    at INFO; any other error stops the step. The flag summaries before and after are recorded as
+    averaging, nothing changes. An intent that is absent or selects no rows (see ``is_missing_intent``) is
+    normal and logged at INFO; any other error stops the step. The flag summaries before and after are recorded as
     'intent_flagging_before' / 'intent_flagging'.
     """
     log.info(f"Intent flagging of {vis}")
@@ -355,7 +363,7 @@ def intent_flagging(ctx, vis):
             log.info(f"  ++==>> Flagging {what} scans (intent='{intent}')")
             _flag_intent(vis, intent, reason)
         except Exception as e:
-            if not is_null_selection(e):
+            if not is_missing_intent(e):
                 raise
             log.info(f"  No {what} scans in {vis} (no rows selected by intent='{intent}').")
     summary_after = flagdata(vis=vis, mode='summary')

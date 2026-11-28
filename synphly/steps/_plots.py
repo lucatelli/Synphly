@@ -77,7 +77,7 @@ def visibilities(ctx, vis, stage, kind, FIELDS, extra_plot=True):
         from ..plotting.visibilities import make_plots_stages_py
         make_plots_stages_py(vis=vis, stage=stage, kind=kind, FIELDS=FIELDS,
                              working_directory=ctx.paths.working_directory,
-                             extra_plot=extra_plot)
+                             extra_plot=extra_plot, mem_fraction=ctx.cfg.plotting.mem_fraction)
     except Exception as e:
         log.warning(f" --==>> Visibility plots '{kind}' failed: {e}")
 
@@ -115,6 +115,75 @@ def bootstrap_fluxes(ctx, fluxdict, field_names_by_id, outfile, spw_freqs_hz=Non
             plot_bootstrap_fluxes(fluxdict, field_names_by_id, outfile, spw_freqs_hz=spw_freqs_hz)
     except Exception as e:
         log.warning(f"Flux plot not generated due to: {e}")
+
+
+def fluxboot_fit(ctx, fit, outfile, **kwargs):
+    """Fluxboot spectral fit of one field (see plotting.fluxes.plot_fluxboot_fit)."""
+    if not _enabled(ctx):
+        return
+    try:
+        from ..plotting.fluxes import plot_fluxboot_fit
+        plot_fluxboot_fit(fit, outfile, **kwargs)
+    except Exception as e:
+        log.warning(f"Fluxboot fit plot not generated due to: {e}")
+
+
+def bootstrap_breakdown(ctx, table, vis, i, models=None):
+    """Per-antenna / per-scan breakdown of the per-spw bootstrap of each phase calibrator (diagnostic, read-only).
+    ``table``: the amplitude table fluxscale used (allcal_ap_short); ``models``: fluxboot setjy models by field ID."""
+    if not _enabled(ctx, 'plot_bootstrap_breakdown'):
+        return
+    try:
+        import os
+        import numpy as np
+        from ..calib.spectral import vla_baseband_of_spw
+        from ..casa import open_msmd, open_table
+        from ..plotting.bootstrap_breakdown import compute_breakdown, plot_bootstrap_breakdown
+        from .ms_info import field_model
+        from .setjy_fluxcal import spw_mean_freqs
+        fm = field_model(ctx)
+        ref = fm.ids('flux')
+        if not ref:
+            return
+        with open_table(table) as tb:
+            cols = {c: tb.getcol(c) for c in ('FIELD_ID', 'ANTENNA1', 'SPECTRAL_WINDOW_ID', 'SCAN_NUMBER', 'TIME',
+                                              'CPARAM', 'FLAG')}
+        with open_msmd(vis) as msmd:
+            bb = vla_baseband_of_spw(list(msmd.namesforspws()))
+            antnames = list(msmd.antennanames())
+        freqs = np.asarray(spw_mean_freqs(vis), dtype=float)
+        for fid in fm.ids('phase'):
+            if fid in ref:
+                continue
+            bd = compute_breakdown(cols['FIELD_ID'], cols['ANTENNA1'], cols['SPECTRAL_WINDOW_ID'],
+                                   cols['SCAN_NUMBER'], cols['TIME'], cols['CPARAM'], cols['FLAG'],
+                                   ref[0], fid, freqs, bb)
+            if not bd['spws'].size:
+                continue
+            model = None
+            m = (models or {}).get(str(fid))
+            if m:
+                from .fluxboot import model_function
+                model = model_function(m, freqs)
+            name = fm.records[fid].name
+            safe = str(name).replace('+', 'p').replace('=', '_').replace(' ', '_').replace('/', '_')
+            plot_bootstrap_breakdown(
+                bd, os.path.join(ctx.paths.plots, f'{i}_bootstrap_breakdown_{safe}_{fid}.pdf'),
+                title=f'{name} ({fid}), iteration {i}: per-spw bootstrap per antenna and per scan '
+                      f'(from {os.path.basename(table)})', model=model, antenna_names=antnames)
+    except Exception as e:
+        log.warning(f"Bootstrap breakdown plot not generated due to: {e}")
+
+
+def phase_transfer(ctx, summary, outfile, title=''):
+    """Phase-transfer diagnostic figure (see plotting.bootstrap_breakdown.plot_phase_transfer)."""
+    if not _enabled(ctx):
+        return
+    try:
+        from ..plotting.bootstrap_breakdown import plot_phase_transfer
+        plot_phase_transfer(summary, outfile, title=title)
+    except Exception as e:
+        log.warning(f"Phase-transfer plot not generated due to: {e}")
 
 
 def plotants(ctx, vis, logpos, figfile):

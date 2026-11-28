@@ -48,6 +48,16 @@ def ms():
     return _casatools.ms()
 
 
+def measures():
+    """Return a new casatools.measures tool."""
+    return _casatools.measures()
+
+
+def quanta():
+    """Return a new casatools.quanta tool."""
+    return _casatools.quanta()
+
+
 @contextmanager
 def open_msmd(vis: str):
     """Open ``vis`` with msmetadata (read only) and always call ``done()``."""

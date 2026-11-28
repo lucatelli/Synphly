@@ -1,0 +1,32 @@
+# Synphly config for 22B-267.sb42704575.eb42948317.59873.086207280096
+# Made by `synphly init`. Only the keys you normally need are here; every other key takes the default of
+# configs/template.toml (all keys, with explanations: docs/config_reference.md). To change one, copy it from the
+# template into this file, under the same [section].
+#
+# Next steps:
+#   1. synphly prepare configs/datasets/22B-267.sb42704575.eb42948317.59873.086207280096.toml        import the data, write the listobs, show the fields and suggested roles
+#   2. edit [sources] below if needed (prepare prints a ready-to-paste block)
+#   3. synphly run configs/datasets/22B-267.sb42704575.eb42948317.59873.086207280096.toml --dry-run  check the steps and the field roles (read-only)
+#   4. synphly run configs/datasets/22B-267.sb42704575.eb42948317.59873.086207280096.toml
+
+[globals]
+experiment_name = "22B-267.sb42704575.eb42948317.59873.086207280096_Ka"           # the MS is <working_directory>/<experiment_name>.ms
+working_directory = "/media/sagauga/galnet/astronomical-data/LIRGI_Sample_v2/NGC6670/VLA_C_Ka/22B-267.sb42704575.eb42948317.59873.086207280096_Sy_v7/"
+asdm_file = "/media/sagauga/starbyte/astronomical-data/LIRGI_Sample_v2/NGC6670/VLA_C_Ka/22B-267.sb42704575.eb42948317.59873.086207280096/vla_data/22B-267/observation.59873.086214699084/22B-267.sb42704575.eb42948317.59873.086207280096"                 # used only if the MS does not exist yet
+do_hanning = false
+
+[sources]
+# Comma-separated field NAMES or IDs. Leave empty to take them from the scan intents.
+# `synphly prepare` shows what the intents give and which IDs are dropped (pointing scans, setup scans, ...).
+flux_calibrator = ""
+bandpass_calibrator = ""
+phase_calibrator = ""
+target = ""
+# fluxscale field IDs; empty = flux calibrator (reference) and all calibrators (transfer)
+transfer = ""
+reference = ""
+# Optional, if a target must use a specific phase calibrator (default: the closest in time):
+# phasecal_for_target = { "TARGET_NAME" = "PHASECAL_NAME" }
+
+[calibrate]
+band = ""                      # L S C X U(=Ku) K A(=Ka) Q; empty = guessed from the frequency

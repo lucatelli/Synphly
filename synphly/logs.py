@@ -36,6 +36,57 @@ def _has_handler(root: logging.Logger, kind: str):
     return None
 
 
+class ContextEventHandler(logging.Handler):
+    """Keeps the WARNING (and above) records of a run in ``ctx.events``, with the step that logged them
+    (``ctx.current_step``), for the run report. At most MAX_EVENTS; the rest are counted in ctx.events_dropped."""
+    MAX_EVENTS = 2000
+
+    def __init__(self, ctx):
+        super().__init__(level=logging.WARNING)
+        self.ctx = ctx
+
+    def emit(self, record):
+        try:
+            events = self.ctx.events
+            if len(events) >= self.MAX_EVENTS:
+                self.ctx.events_dropped = int(getattr(self.ctx, 'events_dropped', 0) or 0) + 1
+                return
+            events.append({'time': datetime.fromtimestamp(record.created).isoformat(timespec='seconds'),
+                           'level': record.levelname, 'step': getattr(self.ctx, 'current_step', '') or '',
+                           'logger': record.name, 'message': record.getMessage()[:4000]})
+        except Exception:                                   # noqa: BLE001 - logging must never fail a run
+            pass
+
+
+def log_position():
+    """(synphly log file, its size in bytes) after a flush, or None without a file log. ``_step`` records the
+    span of each step with it (the run report shows each step's own log lines)."""
+    h = _has_handler(logging.getLogger(), 'file')
+    if h is None:
+        return None
+    try:
+        h.flush()
+        return h.baseFilename, os.path.getsize(h.baseFilename)
+    except OSError:
+        return None
+
+
+def read_log_span(path: str, start: int, end: int, max_bytes: int = 200_000) -> str:
+    """The text of ``path`` between two byte offsets; the head and tail when longer than ``max_bytes``."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(start)
+            n = max(0, end - start)
+            if n <= max_bytes:
+                return f.read(n).decode('utf-8', 'replace')
+            head = f.read(max_bytes // 2).decode('utf-8', 'replace')
+            f.seek(end - max_bytes // 2)
+            tail = f.read(max_bytes // 2).decode('utf-8', 'replace')
+            return f"{head}\n[... {n - max_bytes} bytes left out; see the full log ...]\n{tail}"
+    except OSError:
+        return ''
+
+
 def setup_logging(ctx, console_level: int = logging.INFO) -> str:
     """Configure the synphly + CASA logs in ``ctx.paths.logs``. Returns the synphly log file path."""
     log_dir = ctx.paths.logs
@@ -66,6 +117,13 @@ def setup_logging(ctx, console_level: int = logging.INFO) -> str:
         console.setFormatter(logging.Formatter('%(levelname)s %(message)s'))
         setattr(console, _MARK, 'console')
         root.addHandler(console)
+
+    events = _has_handler(root, 'events')
+    if events is not None:
+        root.removeHandler(events)
+    events = ContextEventHandler(ctx)
+    setattr(events, _MARK, 'events')
+    root.addHandler(events)
 
     logging.getLogger('matplotlib').setLevel(logging.WARNING)
     logging.getLogger('PIL').setLevel(logging.WARNING)
@@ -108,7 +166,8 @@ def write_resolved_config(ctx) -> str:
 
 # config keys holding file paths (resolved against the launch directory before the cwd changes)
 PATH_KEYS = (('globals', 'working_directory'), ('globals', 'asdm_file'), ('globals', 'singularity_path'),
-             ('flagging', 'aoflagger_sif'), ('flagging', 'aoflagger_strategy'), ('flagging', 'manual_file'))
+             ('flagging', 'aoflagger_sif'), ('flagging', 'aoflagger_strategy'), ('flagging', 'manual_file'),
+             ('imaging', 'wsclean_sif'), ('imaging', 'wsclean_temp_dir'))
 
 
 def absolutize_config_paths(cfg, base=None) -> None:

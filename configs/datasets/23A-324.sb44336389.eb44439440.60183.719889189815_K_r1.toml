@@ -1,0 +1,19 @@
+# 23A-324 (NGC6090, VLA A, K band), run R1 of the K/Ka gain-calibration study (2026-10-22): current defaults plus
+# the flag-cascade diagnostic, to attribute the antenna x spw of 3C286 lost between the passes. The fluxboot fit
+# settings are pinned to the committed defaults. The MS is the raw MS split to spw 2~65 (as the original _K.ms).
+
+[globals]
+experiment_name = "23A-324.sb44336389.eb44439440.60183.719889189815_K_r1"
+working_directory = "/media/sagauga/void/astronomical-data/LIRGI_Sample_v2/NGC6090/VLA_A_K/23A-324.sb44336389.eb44439440.60183.719889189815_K_r1/"
+asdm_file = ""
+do_hanning = false
+
+[calibrate]
+band = "K"
+
+[fluxscale]
+spectrum_mode = "fluxboot"
+fluxboot_max_order = 2
+fluxboot_clip_sigma = 4.0
+fluxboot_frac_err_floor = 0.01
+fluxboot_min_snr = 5.0

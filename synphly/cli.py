@@ -8,6 +8,8 @@ Command line interface.
     synphly info CFG                     like prepare, for an existing MS, read-only (imports and writes nothing)
     synphly convert-config IN OUT [--minimal]
                                          convert a legacy INI config to TOML
+    synphly report CFG [--format html|markdown|both] [--open]
+                                         rewrite the run report from <wd>/synphly_state.json (runs nothing)
     synphly steps                        list the pipeline steps
 
 (``python -m synphly ...`` is equivalent.) CFG may be a TOML file or a legacy v0.5 INI file
@@ -86,11 +88,50 @@ def cmd_info(args) -> int:
     return 0
 
 
+def cmd_census(args) -> int:
+    """Read-only RFI census of an existing run (or of another MS of it with --vis); writes only into --out."""
+    from .context import Context
+    from .steps.rficensus import run_census
+    _console_logging()
+    ctx = Context.load(_load(args.config))
+    vis = args.vis or ctx.vis_for_cal
+    if not ctx.field_model:      # a run that stopped early (or none yet): the roles from the MS and [sources]
+        from .steps.ms_info import resolve_fields
+        log.info(f"No field model in the run state; resolving the field roles of {vis}.")
+        resolve_fields(ctx, vis)
+    out = args.out or os.path.join(ctx.paths.working_directory, 'rfi_census')
+    res = run_census(ctx, vis, mode='report', outdir=out, flagversion=args.flagversion, persist=False)
+    return 0 if res is not None else 1
+
+
 def cmd_convert_config(args) -> int:
     from .config import convert_config
     _console_logging()
     convert_config(args.input, args.output, minimal=args.minimal)
     log.info(f"Wrote {args.output}")
+    return 0
+
+
+def cmd_report(args) -> int:
+    """Rewrite the run report of a run from its saved state (no CASA, nothing recomputed)."""
+    from .context import Context
+    from .reporting.summary import write_report
+    _console_logging()
+    cfg = _load(args.config)
+    ctx = Context.load(cfg)
+    if not os.path.exists(ctx.state_file):
+        log.error(f"No run state {ctx.state_file}: run the pipeline first.")
+        return 1
+    failed = [(k, v) for k, v in (ctx.steps or {}).items() if v.get('status') == 'failed']
+    running = [k for k, v in (ctx.steps or {}).items() if v.get('status') == 'running']
+    status = 'failed' if failed else 'running' if running else 'finished'
+    out = write_report(ctx, status=status, error=failed[-1][1].get('error') if failed else None,
+                       fmt=args.format)
+    for kind, path in out.items():
+        log.info(f"  {kind:9s} {path}")
+    if args.open and out.get('html'):
+        import webbrowser
+        webbrowser.open('file://' + os.path.abspath(out['html']))
     return 0
 
 
@@ -140,12 +181,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_info.add_argument('config', help='config file (TOML or legacy INI)')
     p_info.set_defaults(func=cmd_info)
 
+    p_cen = sub.add_parser('census', help='read-only RFI census of a run (or of --vis); changes no flags')
+    p_cen.add_argument('config', help='config file (TOML or legacy INI)')
+    p_cen.add_argument('--vis', help='MS to analyse (default: the calibrated MS of the run)')
+    p_cen.add_argument('--flagversion', default='auto',
+                       help="flags to use: 'auto' (pre-census flags of an earlier run if present), 'current', or a "
+                            "flag version name")
+    p_cen.add_argument('--out', help='output directory (default: <wd>/rfi_census)')
+    p_cen.set_defaults(func=cmd_census)
+
     p_conv = sub.add_parser('convert-config', help='convert a legacy INI config to TOML')
     p_conv.add_argument('input', help='legacy INI config')
     p_conv.add_argument('output', help='output TOML file')
     p_conv.add_argument('--minimal', action='store_true',
                         help='write only the keys that differ from the defaults')
     p_conv.set_defaults(func=cmd_convert_config)
+
+    p_rep = sub.add_parser('report', help='rewrite the run report from the saved state of a run (runs nothing)')
+    p_rep.add_argument('config', help='config file (TOML or legacy INI)')
+    p_rep.add_argument('--format', choices=('html', 'markdown', 'both'),
+                       help='report format (default: [report] format of the config)')
+    p_rep.add_argument('--open', action='store_true', help='open the HTML report in the web browser')
+    p_rep.set_defaults(func=cmd_report)
 
     p_steps = sub.add_parser('steps', help='list the pipeline steps')
     p_steps.set_defaults(func=cmd_steps)
@@ -168,12 +225,13 @@ def main(argv=None) -> int:
         _console_logging()
         log.error(str(e))
         return 2
-    except FileNotFoundError:
+    except FileNotFoundError as e:
+        _console_logging()
         if getattr(args, 'config', None) and not os.path.exists(args.config):
-            _console_logging()
             log.error(f"Config file not found: {args.config}")
-            return 2
-        raise
+        else:
+            log.error(str(e))
+        return 2
 
 
 if __name__ == '__main__':

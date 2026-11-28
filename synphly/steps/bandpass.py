@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import os
 
-from ..calib.tables import flag_fingerprint
+from ..calib.tables import check_delays, flag_fingerprint
 from ..calib.wrappers import get_chan_spws_map, run_bandpass, run_gaincal
 from ..casa import applycal, clearcal, delmod, flagdata, flagmanager
 from . import _plots
@@ -81,6 +81,7 @@ def bandpass_cal(ctx, i=1, calwt=False):
                                     minsnr=c.minsnr_K
                                     )
     gain_tables_BP_dict['bp_K'] = gaintables_temp_K[-1]
+    check_delays(ctx, gain_tables_BP_dict['bp_K'])
 
     tt = str(i) + table_stage_bpcal_d + c.bp_solint_K
     _plots.caltable(ctx, gain_tables_BP_dict['bp_K'], table_type=tt, xaxis='ant1', yaxis='delay')

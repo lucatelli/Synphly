@@ -1,5 +1,6 @@
 """
-Run report: ``<wd>/run_report.json`` and ``<wd>/run_report.md``.
+Run report: ``<wd>/run_report.json`` (always) and ``<wd>/run_report.html`` and/or ``<wd>/run_report.md``
+(``[report] format``: html (default) | markdown | both).
 
 Written at the end of every run and, best effort, when a step fails. Built only from the run context
 (no CASA access), so it can also be regenerated from a saved state::
@@ -12,21 +13,28 @@ Contents: run metadata and log files, the field model (IDs, names, intents, role
 phase calibrator), the reference antenna, the bootstrapped flux densities per iteration, field and spw with
 the fitted values (from the fluxscale dicts in ``ctx.fluxes``), the flag fraction per field after every
 recorded flagging step (``ctx.flag_fractions``), the calibration tables with their priors and solution counts
-(``ctx.tables``), the warnings, the per-step timings and relative links to the main plot directories.
+(``ctx.tables``), the warnings and the WARNING/ERROR log events per step (``ctx.events``), the per-step timings
+and log spans, the images (``ctx.images``) and an index of every plot (synphly.reporting.plots_index).
+
+The content is built once as neutral blocks (synphly.reporting.sections) and rendered to Markdown (to_markdown)
+and HTML (synphly.reporting.html.to_html). ``synphly report CONFIG`` rewrites the report from the saved state.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
 from datetime import datetime
 
 from ..context import jsonable
+from . import sections as S
 
 log = logging.getLogger(__name__)
 
 JSON_NAME = 'run_report.json'
 MD_NAME = 'run_report.md'
+HTML_NAME = 'run_report.html'
 
 
 def _rel(ctx, path):
@@ -42,8 +50,11 @@ def _field_section(ctx) -> dict:
     if not ctx.field_model:
         return {}
     from ..fields import FieldModel
+    from ..steps.ms_info import phasecal_differs_by_band
     fm = FieldModel.from_dict(ctx.field_model)
     out = {'fields': [], 'roles': {}, 'dropped': list(fm.dropped), 'phasecal_for_target': dict(ctx.phasecal_for_target),
+           'phasecal_for_target_band': (dict(ctx.phasecal_for_target_band)
+                                        if phasecal_differs_by_band(ctx) else {}),
            'duplicates': {k: v for k, v in fm.duplicates().items()}, 'differs_from_v05': {}}
     for r in fm.records.values():
         out['fields'].append({'id': r.id, 'name': r.name, 'intents': sorted(r.real_intents) or list(r.intents),
@@ -93,8 +104,19 @@ def _flux_section(ctx) -> dict:
             continue
         if not isinstance(d, dict):
             continue
+        # fluxboot fits the 'short' fluxscale result by default: show the per-spw fluxes that were fitted
+        src = (d.get('fluxboot') or {}).get('source')
+        fd = d.get('fluxscale_short') if src == 'short' and d.get('fluxscale_short') else d.get('fluxscale')
         out[str(it)] = {'fitorder': d.get('fitorder'), 'reference': d.get('reference'),
-                        'transfer': d.get('transfer'), 'fields': _flux_rows(d.get('fluxscale'))}
+                        'transfer': d.get('transfer'), 'fields': _flux_rows(fd),
+                        'fluxscale_source': 'short' if fd is d.get('fluxscale_short') else 'inf'}
+        fb = d.get('fluxboot')
+        if isinstance(fb, dict):
+            out[str(it)]['fluxboot'] = {'source': fb.get('source'), 'fitorder': fb.get('fitorder'),
+                                        'models': fb.get('models', {}), 'fits': fb.get('fits', {}),
+                                        'alt_fits': fb.get('alt_fits', {}),
+                                        'decorrelation': fb.get('decorrelation', {}),
+                                        'band_mode': fb.get('band_mode', 'single')}
     return out
 
 
@@ -128,9 +150,79 @@ def _plot_links(ctx) -> list:
     return out
 
 
+def _spw_section(ctx) -> list:
+    """Lines on the spws left out by [globals] science_spws (synphly.spwselect); [] when none."""
+    d = getattr(ctx, 'spw_selection', None) or {}
+    if not d.get('dropped'):
+        return []
+    from ..spwselect import SpwSelection
+    sel = SpwSelection.from_dict(d)
+    return ([f"spws left out of the calibrated MS (science_spws = {sel.mode}): " + '; '.join(sel.describe())] +
+            [f"kept spws renumbered: {sel.renumbering()} (ids of the imported MS -> calibrated MS)"])
+
+
+_BAND_ORDER = ('P', 'L', 'S', 'C', 'X', 'U', 'K', 'A', 'Q')
+
+
+def _bands(ctx) -> list:
+    """Receiver bands of the calibrated spws (from the saved field model), low to high frequency."""
+    sb = (ctx.field_model or {}).get('spw_band') or {}
+    bands = {b for b in sb.values() if b}
+    if not bands:                       # older states: the bands of the fluxboot fits
+        for d in (ctx.fluxes or {}).values():
+            for f in ((d.get('fluxboot') or {}).get('fits') or {}).values() if isinstance(d, dict) else []:
+                bands |= set((f.get('band_check') or {}) or (f.get('per_band') or {}))
+    return sorted(bands, key=lambda b: _BAND_ORDER.index(b) if b in _BAND_ORDER else 99)
+
+
+def _images_section(ctx) -> list:
+    out = []
+    for r in getattr(ctx, 'images', None) or []:
+        r = dict(r)
+        for k in ('ms', 'image', 'pb_image', 'residual', 'map'):
+            r[k] = _rel(ctx, r.get(k, ''))
+        out.append(r)
+    return out
+
+
+def _resolved_config(ctx) -> str:
+    base = os.path.basename(ctx.log_file or '')
+    if base.startswith('synphly_') and base.endswith('.log'):
+        p = os.path.join(ctx.paths.logs, f"config_resolved_{base[len('synphly_'):-len('.log')]}.toml")
+        if os.path.exists(p):
+            return _rel(ctx, p)
+    return ''
+
+
+def _listobs(ctx) -> list:
+    wd = ctx.paths.working_directory
+    try:
+        return sorted(_rel(ctx, os.path.join(wd, f)) for f in os.listdir(wd) if f.endswith('_listobs.txt'))
+    except OSError:
+        return []
+
+
+def _plot_index(ctx) -> list:
+    from .plots_index import index_plots
+    try:
+        return index_plots(ctx.paths.plots, ctx.paths.working_directory)
+    except OSError:
+        return []
+
+
+def _steps_section(ctx) -> dict:
+    steps = {}
+    for k, v in (ctx.steps or {}).items():
+        v = dict(v)
+        if isinstance(v.get('log'), dict):
+            v['log'] = dict(v['log'], file=_rel(ctx, v['log'].get('file', '')))
+        steps[k] = v
+    return steps
+
+
 def build_report(ctx, status='finished', error=None) -> dict:
     from .. import __version__
-    steps = {k: dict(v) for k, v in (ctx.steps or {}).items()}
+    steps = _steps_section(ctx)
     warnings = list(dict.fromkeys(ctx.warnings or []))
     return jsonable({
         'synphly_version': __version__,
@@ -141,10 +233,16 @@ def build_report(ctx, status='finished', error=None) -> dict:
         'config': ctx.cfg.source_path,
         'working_directory': ctx.paths.working_directory,
         'vis': _rel(ctx, ctx.vis), 'vis_for_cal': _rel(ctx, ctx.vis_for_cal),
+        'spws_left_out': _spw_section(ctx),
         'logs': {'synphly': _rel(ctx, ctx.log_file), 'casa': _rel(ctx, ctx.casa_log_file)},
         'fields': _field_section(ctx),
         'ref_antenna': ctx.ref_antenna,
         'fluxes': _flux_section(ctx),
+        'syspower': dict(getattr(ctx, 'syspower_diag', None) or {}),
+        'flag_cascade': list((getattr(ctx, 'flag_cascade', None) or {}).get('events', [])),
+        'rfi_census': dict(getattr(ctx, 'rfi_census', None) or {}),
+        'phase_transfer': dict(getattr(ctx, 'phase_transfer', None) or {}),
+        'phase_path': dict(getattr(ctx, 'phase_path', None) or {}),
         'flag_fractions': dict(ctx.flag_fractions or {}),
         'tables': _tables_section(ctx),
         'apply_lists': dict(ctx.apply_lists or {}),
@@ -152,6 +250,15 @@ def build_report(ctx, status='finished', error=None) -> dict:
         'steps': steps,
         'total_duration_s': sum(v.get('duration_s') or 0 for v in steps.values()),
         'plots': _plot_links(ctx),
+        'bands': _bands(ctx),
+        'events': list(getattr(ctx, 'events', None) or []),
+        'events_dropped': int(getattr(ctx, 'events_dropped', 0) or 0),
+        'images': _images_section(ctx),
+        'plot_index': _plot_index(ctx),
+        'config_resolved': _resolved_config(ctx),
+        'fields_report': 'fields_report.txt' if os.path.exists(os.path.join(ctx.paths.working_directory,
+                                                                            'fields_report.txt')) else '',
+        'listobs': _listobs(ctx),
     })
 
 
@@ -167,11 +274,64 @@ def _table(header, rows) -> list:
     return lines + ['']
 
 
-def _fmt(v, f='{:.4f}'):
-    try:
-        return f.format(v)
-    except (TypeError, ValueError):
-        return '' if v is None else str(v)
+_fmt = S.fmt
+_MD_MAX_PLOT_LINKS = 12
+
+
+def _slug(title: str) -> str:
+    """GitHub-style heading anchor."""
+    t = re.sub(r'[^\w\- ]', '', title.lower()).strip()
+    return t.replace(' ', '-')
+
+
+def _md_plots(rep, block) -> list:
+    entries = S.match_plots(rep, block['section'], block.get('match'))
+    if not entries:
+        return []
+    out = ['Plots:', '']
+    for e in entries[:_MD_MAX_PLOT_LINKS]:
+        link = e['path'] or e['pdf']
+        out.append(f"- [{e['caption']}]({link})" + (f" ([pdf]({e['pdf']}))" if e['path'] and e['pdf'] else ''))
+    if len(entries) > _MD_MAX_PLOT_LINKS:
+        dirs = sorted({os.path.dirname(e['path'] or e['pdf']) for e in entries[_MD_MAX_PLOT_LINKS:]})
+        out.append(f"- ... and {len(entries) - _MD_MAX_PLOT_LINKS} more in " +
+                   ', '.join(f"[{d}]({d})" for d in dirs))
+    return out + ['']
+
+
+def _md_blocks(rep, blocks) -> list:
+    L = []
+    for b in blocks:
+        t = b['t']
+        if t == 'h':
+            L += [f"### {b['text']}", '']
+        elif t == 'p':
+            L += [b['text'], '']
+        elif t == 'table':
+            L += _table(b['head'], b['rows'])
+        elif t == 'list':
+            L += [f"- {x}" for x in b['items']] + ['']
+        elif t == 'plots':
+            L += _md_plots(rep, b)
+    return L
+
+
+def _md_summary(rep) -> list:
+    roles = [(r, S.role_names(rep, r)) for r in ('flux', 'bandpass', 'phase', 'target')]
+    L = ['## Summary', '']
+    if any(n for _, n in roles):
+        L.append('- fields: ' + '; '.join(f"{r} {', '.join(n)}" for r, n in roles if n))
+    if rep.get('bands'):
+        L.append(f"- receiver bands: {', '.join(rep['bands'])}")
+    for c in S.calibrator_fluxes(rep):
+        L.append(f"- {c['name']}: {_fmt(c['S0'], '{:.4g}')} +/- {_fmt(c['err'], '{:.2g}')} Jy at "
+                 f"{_fmt(c['ref_ghz'], '{:.3f}')} GHz, alpha {_fmt(c['alpha'], '{:+.3f}')} ({c['source']})")
+    ff = S.final_flags(rep)
+    if ff:
+        L.append('- targets flagged after the last step: ' + ', '.join(f"{n} {100 * v:.1f} %" for n, v in ff))
+    L.append(f"- warnings: {len(rep.get('warnings') or [])}; log warnings/errors: {len(rep.get('events') or [])}"
+             + (f"; images: {len(rep['images'])}" if rep.get('images') else ''))
+    return L + ['']
 
 
 def to_markdown(rep: dict) -> str:
@@ -180,82 +340,50 @@ def to_markdown(rep: dict) -> str:
          f"- synphly {rep['synphly_version']}, generated {rep['generated']}",
          f"- config: `{rep.get('config')}`", f"- working directory: `{rep['working_directory']}`",
          f"- calibrated MS: `{rep['vis_for_cal']}`",
+         *[f"- {t}" for t in rep.get('spws_left_out') or []],
          f"- logs: [{rep['logs']['synphly']}]({rep['logs']['synphly']}), "
          f"[{rep['logs']['casa']}]({rep['logs']['casa']})",
          f"- reference antenna: {rep['ref_antenna'] or '-'}", '']
-
-    fs = rep.get('fields') or {}
-    L += ['## Fields', '']
-    L += _table(['ID', 'Name', 'Intents', 'Scans', 'Rows', 'Roles', 'Notes'],
-                [(f['id'], f['name'], ','.join(f['intents']), f['nscans'], f['nrows'], ','.join(f['roles']) or '-',
-                  '; '.join(f['notes'])) for f in fs.get('fields', [])])
-    if fs.get('roles'):
-        L += ['Roles (field IDs): ' + '; '.join(f"{k}: {','.join(map(str, v)) or '-'}"
-                                                 for k, v in fs['roles'].items()), '']
-    if fs.get('phasecal_for_target'):
-        L += ['Phase calibrator per target: ' + ', '.join(f"{t} -> {c}"
-                                                           for t, c in fs['phasecal_for_target'].items()), '']
-    if fs.get('dropped'):
-        L += ['Dropped field IDs:', '']
-        L += _table(['ID', 'Name', 'Role', 'Reason'], [(d['id'], d['name'], d['role'], d['reason'])
-                                                        for d in fs['dropped']])
-    for role, d in (fs.get('differs_from_v05') or {}).items():
-        L.append(f"- {role}: v0.5 name selection -> IDs {d['legacy']}, v0.6 -> {d['new']}")
-    L.append('')
-
-    L += ['## Flux densities', '']
-    for it, d in (rep.get('fluxes') or {}).items():
-        if it == 'setjy_fluxcal':
-            continue
-        L += [f"### Iteration {it} (fluxscale fitorder={d.get('fitorder')}, reference={d.get('reference')}, "
-              f"transfer={d.get('transfer')})", '']
-        L += _table(['Field', 'Name', 'Fit flux [Jy]', 'err', 'spidx', 'ref freq [GHz]'],
-                    [(f['field'], f['name'], _fmt(f['fit_flux_jy']), _fmt(f['fit_flux_err_jy']),
-                      ', '.join(_fmt(x, '{:.3f}') for x in f['spidx']),
-                      _fmt((f['fit_ref_freq_hz'] or 0) / 1e9 if f['fit_ref_freq_hz'] else None, '{:.4f}'))
-                     for f in d['fields']])
-        rows = [(f['field'], f['name'], s['spw'], _fmt(s['flux_jy']), _fmt(s['err_jy']), s['nsol'])
-                for f in d['fields'] for s in f['spws']]
-        L += ['Per spw:', ''] + _table(['Field', 'Name', 'spw', 'Flux [Jy]', 'err', 'nsol'], rows)
-
-    ff = rep.get('flag_fractions') or {}
-    L += ['## Flag fraction per field after each step', '']
-    fields = list(dict.fromkeys(k for v in ff.values() for k in v))
-    L += _table(['Step'] + fields, [[step] + [_fmt(100 * v[f], '{:.1f}%') if f in v else '' for f in fields]
-                                    for step, v in ff.items()])
-
-    L += ['## Calibration tables', '']
-    L += _table(['Table', 'Type', 'Step', 'Fields', 'Priors', 'Unflagged', 'Reused'],
-                [(t['name'], t['type'], t['step'], t['fields'], ', '.join(t['priors']),
-                  _fmt(100 * t['unflagged_fraction'], '{:.1f}%') if t['unflagged_fraction'] is not None else '',
-                  ('yes' if t['reused'] else 'no') + ('' if t['hash_verified'] else ' (unverified)'))
-                 for t in rep.get('tables', [])])
-
-    L += ['## Warnings', '']
-    L += [f"- {w}" for w in rep.get('warnings', [])] or ['(none)']
-    L.append('')
-
-    L += ['## Steps', '']
-    L += _table(['Step', 'Status', 'Start', 'Duration [min]', 'Error'],
-                [(k, v.get('status'), v.get('start'),
-                  _fmt((v.get('duration_s') or 0) / 60.0, '{:.2f}'), v.get('error') or '')
-                 for k, v in rep.get('steps', {}).items()])
-    L += [f"Total: {_fmt(rep.get('total_duration_s', 0) / 60.0, '{:.1f}')} min", '']
-
+    L += _md_summary(rep)
+    secs = S.sections(rep)
+    # warnings right after the summary
+    secs = [s for s in secs if s['id'] == 'warnings'] + [s for s in secs if s['id'] != 'warnings']
+    L += ['## Contents', ''] + [f"- [{s['title']}](#{_slug(s['title'])})" for s in secs] + \
+         ['- [Plots](#plots)', '']
+    for sec in secs:
+        L += [f"## {sec['title']}", '']
+        L += _md_blocks(rep, sec['blocks'])
     L += ['## Plots', '']
     L += [f"- [{p}]({p})" for p in rep.get('plots', [])] or ['(none)']
     L.append('')
     return '\n'.join(L)
 
 
-def write_report(ctx, status='finished', error=None):
-    """Write run_report.json and run_report.md in the working directory. Returns (json_path, md_path)."""
+def write_report(ctx, status='finished', error=None, fmt=None, quiet=False) -> dict:
+    """Write run_report.json and, per ``fmt`` (default [report] format), run_report.html and/or run_report.md in
+    the working directory. Returns {'json': path, 'html': path, 'markdown': path} of the files written."""
+    rcfg = getattr(ctx.cfg, 'report', None)
+    fmt = fmt or (rcfg.format if rcfg else 'html')
     rep = build_report(ctx, status=status, error=error)
     wd = ctx.paths.working_directory
-    jpath, mpath = os.path.join(wd, JSON_NAME), os.path.join(wd, MD_NAME)
-    with open(jpath, 'w') as f:
+    out = {'json': os.path.join(wd, JSON_NAME)}
+    with open(out['json'], 'w') as f:
         json.dump(rep, f, indent=1, default=str)
-    with open(mpath, 'w') as f:
-        f.write(to_markdown(rep))
-    log.info(f"Run report: {mpath}")
-    return jpath, mpath
+    if fmt in ('markdown', 'both'):
+        out['markdown'] = os.path.join(wd, MD_NAME)
+        with open(out['markdown'], 'w') as f:
+            f.write(to_markdown(rep))
+    if fmt in ('html', 'both'):
+        from .html import to_html
+        from .plots_index import make_thumbnails
+        if rcfg is None or rcfg.thumbnails:
+            make_thumbnails(rep['plot_index'], wd)
+        out['html'] = os.path.join(wd, HTML_NAME)
+        tmp = out['html'] + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(to_html(rep, wd))
+        os.replace(tmp, out['html'])
+    if not quiet:
+        main = out.get('html') or out.get('markdown') or out['json']
+        log.info(f"Run report: {main}" + (f"  (file://{os.path.abspath(main)})" if main.endswith('.html') else ''))
+    return out

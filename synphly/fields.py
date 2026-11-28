@@ -16,6 +16,8 @@ API:
     fm.calibrator_ids() -> list[int]             # flux + bandpass + phase (unique, sorted)
     fm.calibrator_selection() -> str
     fm.phasecal_for_target(override=None) -> dict[int, int]   # target ID -> phase calibrator ID
+    fm.phasecal_for_target_band(override=None) -> dict[int, dict[str, int]]   # per receiver band
+    fm.bands() -> list[str]; fm.band_spws(band) -> list[int]  # receiver bands of the MS (spw names/freqs)
     fm.duplicates() -> dict[str, list[int]]      # name -> IDs sharing it
     fm.fluxscale_reference() -> list[int]
     fm.fluxscale_transfer() -> list[int]
@@ -88,6 +90,8 @@ class FieldRecord:
     scan_times: dict = field(default_factory=dict)
     # scan number -> stripped intents of that scan
     scan_intents: dict = field(default_factory=dict)
+    # scan number -> spw ids of that scan (band switching: one receiver per scan)
+    scan_spws: dict = field(default_factory=dict)
     ra_rad: float = 0.0
     dec_rad: float = 0.0
     roles: list = field(default_factory=list)
@@ -115,6 +119,7 @@ class FieldRecord:
         d = asdict(self)
         d['scan_times'] = {str(k): [float(v[0]), float(v[1])] for k, v in self.scan_times.items()}
         d['scan_intents'] = {str(k): list(v) for k, v in self.scan_intents.items()}
+        d['scan_spws'] = {str(k): [int(s) for s in v] for k, v in self.scan_spws.items()}
         return d
 
     @classmethod
@@ -132,14 +137,18 @@ class FieldRecord:
                                for k, v in d.get('scan_times', {}).items()},
                    scan_intents={int(k): [_strip_intent(i) for i in v]
                                  for k, v in d.get('scan_intents', {}).items()},
+                   scan_spws={int(k): [int(s) for s in v] for k, v in d.get('scan_spws', {}).items()},
                    ra_rad=float(d.get('ra_rad', 0.0)), dec_rad=float(d.get('dec_rad', 0.0)),
                    roles=list(d.get('roles', [])), notes=list(d.get('notes', [])))
 
 
 class FieldModel:
     def __init__(self, records: list, vis: str = '', nspw: int = 0, freq_min_hz: float = 0.0,
-                 freq_max_hz: float = 0.0, freq_mean_hz: float = 0.0):
+                 freq_max_hz: float = 0.0, freq_mean_hz: float = 0.0, spw_band: dict = None):
         self.records = {r.id: r for r in sorted(records, key=lambda r: r.id)}
+        # spw id -> receiver band (synphly.bands.band_of_spw); empty for models saved before v0.8
+        self.spw_band = {int(k): str(v) for k, v in (spw_band or {}).items()}
+        self.phasecal_warnings = []        # per-band pairing problems (phasecal_for_target_band)
         self.vis = vis
         self.nspw = int(nspw)
         self.freq_min_hz = float(freq_min_hz)
@@ -164,7 +173,14 @@ class FieldModel:
         with open_msmd(vis) as msmd:
             names = list(msmd.fieldnames())
             nspw = int(msmd.nspw())
-            freqs = np.concatenate([np.asarray(msmd.chanfreqs(s), dtype=float) for s in range(nspw)])
+            chan_freqs = [np.asarray(msmd.chanfreqs(s), dtype=float) for s in range(nspw)]
+            freqs = np.concatenate(chan_freqs)
+            try:
+                spw_names = list(msmd.namesforspws())
+            except (AttributeError, RuntimeError):
+                spw_names = []
+            from .bands import band_of_spw
+            spw_band = band_of_spw(spw_names, [float(np.mean(f)) for f in chan_freqs])
             scan_info = {}
             for scan in msmd.scannumbers():
                 scan = int(scan)
@@ -174,7 +190,12 @@ class FieldModel:
                 except RuntimeError as exc:
                     logger.warning(f"Could not read times/intents of scan {scan} in {vis}: {exc}")
                     continue
-                scan_info[scan] = ([float(times.min()), float(times.max())] if times.size else None, s_int)
+                try:
+                    s_spws = sorted(int(x) for x in msmd.spwsforscan(scan))
+                except (AttributeError, RuntimeError):
+                    s_spws = []
+                scan_info[scan] = ([float(times.min()), float(times.max())] if times.size else None, s_int,
+                                   s_spws)
 
             records = []
             for fid, name in enumerate(names):
@@ -195,6 +216,8 @@ class FieldModel:
                         if scan_info[s][0] is not None:
                             rec.scan_times[s] = scan_info[s][0]
                         rec.scan_intents[s] = scan_info[s][1]
+                        if scan_info[s][2]:
+                            rec.scan_spws[s] = scan_info[s][2]
                 records.append(rec)
 
         with open_table(vis) as tb:
@@ -204,13 +227,14 @@ class FieldModel:
             rec.nrows = int(counts[rec.id])
 
         return cls(records, vis=vis, nspw=nspw, freq_min_hz=float(freqs.min()),
-                   freq_max_hz=float(freqs.max()), freq_mean_hz=float(freqs.mean()))
+                   freq_max_hz=float(freqs.max()), freq_mean_hz=float(freqs.mean()), spw_band=spw_band)
 
     @classmethod
     def from_dict(cls, d: dict) -> 'FieldModel':
         fm = cls([FieldRecord.from_dict(r) for r in d['fields']], vis=d.get('vis', ''),
                  nspw=d.get('nspw', 0), freq_min_hz=d.get('freq_min_hz', 0.0),
-                 freq_max_hz=d.get('freq_max_hz', 0.0), freq_mean_hz=d.get('freq_mean_hz', 0.0))
+                 freq_max_hz=d.get('freq_max_hz', 0.0), freq_mean_hz=d.get('freq_mean_hz', 0.0),
+                 spw_band=d.get('spw_band'))
         if d.get('resolved'):
             fm._roles = {r: [int(i) for i in d.get('roles', {}).get(r, [])] for r in ROLES}
             fm.dropped = list(d.get('dropped', []))
@@ -225,11 +249,14 @@ class FieldModel:
         d = {'vis': self.vis, 'nspw': self.nspw, 'freq_min_hz': self.freq_min_hz,
              'freq_max_hz': self.freq_max_hz, 'freq_mean_hz': self.freq_mean_hz,
              'fields': [r.to_dict() for r in self.records.values()],
+             'spw_band': {str(k): v for k, v in self.spw_band.items()},
              'resolved': self._resolved}
         if self._resolved:
             d.update({'roles': {r: list(v) for r, v in self._roles.items()},
                       'dropped': list(self.dropped), 'legacy': dict(self._legacy),
-                      'phasecal_override': {str(k): str(v) for k, v in self._phasecal_override.items()},
+                      'phasecal_override': {str(k): ({str(b): str(c) for b, c in v.items()}
+                                                     if isinstance(v, dict) else str(v))
+                                            for k, v in self._phasecal_override.items()},
                       'transfer_cfg': self._transfer_cfg, 'reference_cfg': self._reference_cfg})
         return d
 
@@ -355,7 +382,7 @@ class FieldModel:
         self._reference_cfg = getattr(sources_cfg, 'reference', '') or ''
         self._resolved = True
         if self._phasecal_override:
-            self.phasecal_for_target()      # validate early
+            self.phasecal_for_target_band()      # validate early
         return self
 
     def _check(self):
@@ -419,16 +446,18 @@ class FieldModel:
     # ------------------------------------------------------------------------------------------
     # target -> phase calibrator
     # ------------------------------------------------------------------------------------------
-    def _intervals(self, rec: FieldRecord) -> list:
+    def _intervals(self, rec: FieldRecord, band: str = None) -> list:
+        """[(t_start, t_end)] of the scans of ``rec`` (only those observed in ``band`` if given)."""
+        keep = (lambda s: True) if band is None else (lambda s: band in self._scan_bands(rec, s))
         if rec.scan_times:
-            return [tuple(rec.scan_times[s]) for s in sorted(rec.scan_times)]
+            return [tuple(rec.scan_times[s]) for s in sorted(rec.scan_times) if keep(s)]
         # no times: fall back to scan numbers as a proxy for time order
-        return [(float(s), float(s)) for s in rec.scans]
+        return [(float(s), float(s)) for s in rec.scans if keep(s)]
 
-    def _time_gap(self, target_id: int, cal_id: int) -> float:
-        """Median over the target scans of the minimal gap to any scan of the calibrator."""
-        t_int = self._intervals(self.records[target_id])
-        c_int = self._intervals(self.records[cal_id])
+    def _time_gap(self, target_id: int, cal_id: int, band: str = None) -> float:
+        """Median over the target scans of the minimal gap to any scan of the calibrator (in ``band``)."""
+        t_int = self._intervals(self.records[target_id], band)
+        c_int = self._intervals(self.records[cal_id], band)
         if not t_int or not c_int:
             return float('inf')
         gaps = []
@@ -436,8 +465,37 @@ class FieldModel:
             gaps.append(min(max(0.0, c - b, a - d) for c, d in c_int))
         return float(np.median(gaps))
 
-    def _closest(self, target_id: int, candidates: list) -> int:
-        return min(candidates, key=lambda c: (self._time_gap(target_id, c), c))
+    def _closest(self, target_id: int, candidates: list, band: str = None) -> int:
+        return min(candidates, key=lambda c: (self._time_gap(target_id, c, band), c))
+
+    # ------------------------------------------------------------------------------------------
+    # receiver bands (several receivers in one MS, band switching between scans)
+    # ------------------------------------------------------------------------------------------
+    def bands(self) -> list:
+        """Receiver bands of the MS, in spw order ([] if unknown: field model saved before v0.8)."""
+        return list(dict.fromkeys(self.spw_band[s] for s in sorted(self.spw_band)))
+
+    def band_spws(self, band: str) -> list:
+        return sorted(s for s, b in self.spw_band.items() if b == band)
+
+    def _scan_bands(self, rec: FieldRecord, scan: int) -> set:
+        return {self.spw_band[s] for s in rec.scan_spws.get(scan, ()) if s in self.spw_band}
+
+    def field_bands(self, field_id: int) -> list:
+        """Bands in which ``field_id`` has scans (in band order)."""
+        rec = self.records[field_id]
+        have = set().union(*(self._scan_bands(rec, s) for s in rec.scan_spws)) if rec.scan_spws else set()
+        return [b for b in self.bands() if b in have]
+
+    def _band_switched(self) -> bool:
+        """Several bands and per-scan spws known: the phase calibrator can differ per band."""
+        return len(self.bands()) > 1 and any(r.scan_spws for r in self.records.values())
+
+    @staticmethod
+    def _band_key(key) -> str:
+        from .bands import _RECEIVER_BAND
+        k = str(key).strip().upper()
+        return _RECEIVER_BAND.get(k, k)
 
     def _ids_in_role(self, token, role: str, label: str) -> list:
         tok = str(token).strip()
@@ -460,6 +518,8 @@ class FieldModel:
         forced = {}
         for key, value in (override or {}).items():
             tids = self._ids_in_role(key, 'target', 'target')
+            if isinstance(value, dict):         # per band: phasecal_for_target_band
+                continue
             cids = self._ids_in_role(value, 'phase', 'phase calibrator')
             for t in tids:
                 forced[t] = cids
@@ -468,6 +528,61 @@ class FieldModel:
             if not cands:
                 continue
             out[t] = self._closest(t, cands)
+        return out
+
+    def phasecal_for_target_band(self, override=None) -> dict:
+        """
+        target ID -> {band: phase calibrator ID}. With band switching a target can have a different phase
+        calibrator per receiver band (20B-279: SN 2004C with J1035+5628 at L, J1127+5650 at S and C). Per band of
+        the target, the calibrator of phasecal_for_target() is kept when it has scans in that band; otherwise the
+        calibrator closest in time to the target's scans in that band, among those observed in it. A single band
+        (or a field model without per-scan spws) therefore gives exactly phasecal_for_target(), as {band: cal}.
+        Override: ``"T" = "P"`` as phasecal_for_target (all bands of T), or ``"T" = { L = "P1", S = "P2" }`` per
+        band (the other bands of T by the rule). Problems (a band without any calibrator: it keeps the calibrator
+        of phasecal_for_target, whose missing solutions flag it in applycal) are in ``self.phasecal_warnings``.
+        """
+        self._check()
+        override = self._phasecal_override if override is None else override
+        base = self.phasecal_for_target(override)
+        self.phasecal_warnings = []
+        bands = self.bands()
+        if not self._band_switched():
+            return {t: {(bands[0] if len(bands) == 1 else ''): c} for t, c in base.items()}
+        per_band = {}
+        for key, value in (override or {}).items():
+            if not isinstance(value, dict):
+                continue
+            for t in self._ids_in_role(key, 'target', 'target'):
+                for b, cal in value.items():
+                    band = self._band_key(b)
+                    if band not in bands:
+                        raise FieldModelError(f"phasecal_for_target '{key}': band '{b}' is not in the MS "
+                                              f"(bands: {', '.join(bands)})")
+                    per_band[(t, band)] = self._ids_in_role(cal, 'phase', 'phase calibrator')
+        phase = self.ids('phase')
+        out = {}
+        for t, c0 in base.items():
+            name = self.records[t].name
+            out[t] = {}
+            for band in self.field_bands(t) or bands:
+                observed = [c for c in phase if band in self.field_bands(c)]
+                if (t, band) in per_band:
+                    cands = per_band[(t, band)]
+                    if not any(c in observed for c in cands):
+                        self.phasecal_warnings.append(
+                            f"phasecal_for_target: {name} ({t}) band {band}: calibrator "
+                            f"{','.join(map(str, cands))} (config) has no scans in band {band}")
+                    out[t][band] = self._closest(t, [c for c in cands if c in observed] or cands, band)
+                elif c0 in observed:
+                    out[t][band] = c0
+                elif observed:
+                    out[t][band] = self._closest(t, observed, band)
+                else:
+                    out[t][band] = c0
+                    self.phasecal_warnings.append(
+                        f"phasecal_for_target: {name} ({t}) band {band}: no phase calibrator was observed in band "
+                        f"{band}; {self.records[c0].name} ({c0}) has no solutions there and applycal will flag "
+                        f"band {band} of {name}")
         return out
 
     # ------------------------------------------------------------------------------------------
@@ -524,6 +639,11 @@ class FieldModel:
             pmap = self.phasecal_for_target()
             if pmap:
                 lines.append('phasecal_for_target: ' + ', '.join(f"{t}->{c}" for t, c in pmap.items()))
+            if self._band_switched():
+                bmap = self.phasecal_for_target_band()
+                if any(set(m.values()) != {pmap.get(t)} for t, m in bmap.items()):
+                    lines.append('phasecal_for_target per band: ' + '; '.join(
+                        f"{t}: " + ', '.join(f"{b}->{c}" for b, c in m.items()) for t, m in bmap.items()))
             for role, d in self.compare_legacy().items():
                 lines.append(f"differs from v0.5 name selection [{role}]: legacy {d['legacy']} -> new {d['new']}")
         if self.nspw:

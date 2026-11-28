@@ -1,262 +1,220 @@
 """
-Quick-look imaging of the split fields with tclean (ported from v0.5 ``helper_functions``:
-run_imaging_tclean, check_longest_baseline, check_band, eimshow).
+Imaging of the split target MSs, with WSClean (default) or tclean, and a radio map of every image.
+
+The MSs are the final split target MSs (one per target and receiver band with [calibrate] split_per_band; older
+all-band splits work too). For each MS:
+
+  geometry   field of view = fov_pb_factor x primary-beam FWHM (1.02 lambda / D), cell = (lambda / B_max) /
+             pix_per_beam, at the mean frequency of the MS. Above max_imsize pixels the cell is coarsened to cover
+             the same field (fewer pixels per beam; no uv-taper).
+  image      <wd>/fields/<field>/images/<ms stem>.<imager>*  (WSClean: -MFS-image.fits, -MFS-image-pb.fits, ...;
+             tclean: .image.tt0 etc., exported to FITS). An existing image is not made again.
+  map        <wd>/plots/imaging/<ms stem>.<imager>_map.png (synphly.plotting.images.plot_radio_map)
+  record     ctx.images (run report)
+
+WSClean runs as an external program (synphly.wsclean: native install or container image).
 """
 from __future__ import annotations
 
 import logging
+import math
 import os
+import shutil
+import uuid
 
 import numpy as np
 
-from ..casa import exportfits, open_ms, open_msmd, tclean
+from ..casa import exportfits, open_msmd, open_table, tclean
 
 log = logging.getLogger(__name__)
 
-
-def check_band(vis):
-    """Return (band_name, mean_freq, max_freq, min_freq) with frequencies in GHz."""
-    band_name = None
-    freq_ranges = {
-        (1, 2): "L",
-        (2, 4): "S",
-        (4, 8): "C",
-        (8, 12): "X",
-        (12, 18): "Ku",
-        (18, 26.5): "K",
-        (26.5, 40): "Ka",
-        (40, 50): "Q",
-    }
-    with open_msmd(vis) as msmd:
-        bandwidth = msmd.bandwidths()
-        nspw = len(bandwidth)
-        chan_freqs_all = np.empty(nspw, dtype=object)
-        spws_freq = np.zeros(nspw)
-        for nch in range(nspw):
-            chan_freqs_all[nch] = msmd.chanfreqs(nch)
-            spws_freq[nch] = np.nanmean(chan_freqs_all[nch])
-
-    mean_freq = np.nanmean(spws_freq) * 1e-9
-    max_freq = np.nanmax(spws_freq) * 1e-9
-    min_freq = np.nanmin(spws_freq) * 1e-9
-    for range_, band in freq_ranges.items():
-        if mean_freq >= range_[0] and mean_freq <= range_[1]:
-            band_name = band
-    return band_name, mean_freq, max_freq, min_freq
+C_LIGHT = 299_792_458.0
+RAD2ASEC = 180.0 / math.pi * 3600.0
 
 
-def check_longest_baseline(vis):
-    """Longest baseline of ``vis`` in wavelengths at its highest spw frequency.
-
-    (v0.5 read the uvw from the global vis_for_cal instead of ``vis``; both the uvw and the frequencies now come
-    from ``vis``.)"""
-    with open_ms(vis) as ms:
-        ms.selectinit(datadescid=0)
-        uvw = ms.getdata('uvw')['uvw']
-    uvdist_meters = np.sqrt(uvw[0] ** 2 + uvw[1] ** 2)
-    longest_baseline_meters = np.nanmax(uvdist_meters)
-    band_name, mean_freq, max_freq, min_freq = check_band(vis)
-    frequency_hz = max_freq * 1e9
-    speed_of_light = 3e8  # m/s
-    wavelength_meters = speed_of_light / frequency_hz
-    longest_baseline_lambda = longest_baseline_meters / wavelength_meters
-    return longest_baseline_lambda
-
-
-def run_imaging_tclean(ctx, fields_to_image):
-    timebin_longer = ctx.cfg.calibrate.timebin_longer
-    parallel = ctx.cfg.imaging.parallel
-    fields_dir = ctx.paths.fields
-
-    calcpsf = True
-    spw = ''
-    outlierfile = ''
-    specmode = 'mfs'
-    deconvolver = 'mtmfs'
-    ext = ''
-    gridder = 'standard'
-    wprojplanes = 1024
-    scales = [0, 5, 20]
-    interactive = False
-    datacolumn = 'data'
-    usemask = 'auto-multithresh'
-    niter = 1500
-    mask = ''
-    cycleniter = 200
-    smallscalebias = 0.75
-    robust = 0.5
-    weighting = 'briggs'
-    gain = 0.1
-    pblimit = -0.1
-    nterms = 2
-    sidelobethreshold = 3.0
-    noisethreshold = 6.0
-    lownoisethreshold = 4.0
-    minbeamfrac = 0.2
-    growiterations = 75
-    negativethreshold = 0.0
-    fastnoise = False
-    phasecenter = ''
-    psfphasecenter = ''
-    usepointing = True
-    uvtaper = ''
-    uvrange = ''
-    imsize = 3072
-    if deconvolver == 'mtmfs':
-        ext = ext + '.tt0'
-
-    for field_to_image in fields_to_image:
-        formated_field = field_to_image.replace(' ', '').replace('/', '')
-        # v0.5 built this path as f"{working_directory}fields/..." (missing '/').
-        g_name = f"{fields_dir}/{formated_field}/{formated_field}.calibrated.avg{timebin_longer}"
-        g_vis = g_name + '.ms'
-        log.info(f" ++==>> Checking splited visibility: {g_vis}")
-
-        if os.path.exists(f'{g_vis}'):
-            imagename = (f"{fields_dir}/{formated_field}/"
-                         f"phasecal_image_{formated_field}.calibrated.avg{timebin_longer}")
-            longest_baseline_lambda = check_longest_baseline(g_vis)
-            cell_float = (180.0 * 3600 / (np.pi * 5)) * (1.0 / longest_baseline_lambda)
-            cell = f'{cell_float:.2f}arcsec'
-            log.info(f" ++==>> Imaging field {formated_field}")
-            log.info(f"      > Image name prefix: {imagename}")
-            log.info(f"      > Cell size: {cell}")
-
-            if not os.path.exists(imagename + '.image' + ext):
-                tclean(vis=g_vis,
-                       imagename=imagename,
-                       spw=spw, field=field_to_image, outlierfile=outlierfile, gain=gain,
-                       specmode=specmode, deconvolver=deconvolver, gridder=gridder,
-                       wprojplanes=wprojplanes,
-                       scales=scales, smallscalebias=smallscalebias,
-                       imsize=imsize, cell=cell,
-                       weighting=weighting, robust=robust,
-                       niter=niter, interactive=interactive,
-                       pblimit=pblimit, nterms=nterms,
-                       usemask=usemask,
-                       mask=mask, pbcor=True,
-                       sidelobethreshold=sidelobethreshold,
-                       noisethreshold=noisethreshold,
-                       lownoisethreshold=lownoisethreshold,
-                       minbeamfrac=minbeamfrac, fastnoise=fastnoise,
-                       usepointing=usepointing, psfphasecenter=psfphasecenter,
-                       phasecenter=phasecenter,
-                       datacolumn=datacolumn, cycleniter=cycleniter, calcpsf=calcpsf,
-                       growiterations=growiterations,
-                       negativethreshold=negativethreshold, parallel=parallel,
-                       verbose=True, uvtaper=uvtaper, uvrange=uvrange,
-                       savemodel='none')
-                exportfits(imagename=imagename + '.image' + ext,
-                           fitsimage=imagename + '.image' + ext + '.fits',
-                           velocity=True)
-            else:
-                log.warning(f"Image {imagename + '.image' + ext} exists. Will not image again")
-            if ctx.cfg.plotting.plot_backend != 'none':
-                try:
-                    eimshow(imagename + '.image' + ext + '.fits',
-                            num_contours=6,
-                            mad_factor=6)
-                except Exception as e:
-                    log.warning(f" --==>> Could not plot image {imagename + '.image' + ext + '.fits'}: {e}")
-                    log.warning(" --==>> You may need to install astropy inside CASA.")
-
-
-def eimshow(imagename, num_contours=5, mad_factor=6, contour_max_factor=0.95,
-            cmap='magma_r', cutout_size=256):
-    """
-    enhanced-imshow: plot a FITS image with geometric contours, saved as ``<image>_map.jpg``.
-
-    Parameters:
-    - imagename: Path to the FITS file containing the image data.
-    - num_contours: Number of contour levels.
-    - mad_factor: Factor to multiply the MAD value for the minimum contour level.
-    - contour_max_factor: Maximum fraction of the peak value for the highest contour.
-    - cmap: Colormap for the image display.
-    """
-    import matplotlib.pyplot as plt
-    import matplotlib.ticker as mticker
-    from astropy.io import fits
-    from astropy.stats import mad_std
-    from astropy.visualization import simple_norm
-    from mpl_toolkits.axes_grid1 import make_axes_locatable
-
-    class CustomFormatter(mticker.ScalarFormatter):
-        def __init__(self, factor=1, **kwargs):
-            self.factor = factor
-            mticker.ScalarFormatter.__init__(self, **kwargs)
-
-        def __call__(self, x, pos=None):
-            x = x * self.factor
-            if x == 0:
-                return "0.00"
-            return "{:.2f}".format(x)
-
-    with fits.open(imagename) as hdul:
-        image_data = hdul[0].data
-    if len(image_data.shape) == 4:
-        image_data = image_data[0][0]
-    peak_y, peak_x = np.unravel_index(np.argmax(image_data), image_data.shape)
-
-    # robust standard deviation using MAD; minimum contour level proportional to it
-    mad_std_value = mad_std(image_data)
-    min_contour_level = mad_factor * mad_std_value
-    max_value = np.max(image_data)
-
-    # If a cutout size is specified, extract the region centered on the peak
-    if cutout_size is not None:
-        half_size = cutout_size // 2
-        x_min = max(peak_x - half_size, 0)
-        x_max = min(peak_x + half_size, image_data.shape[1])
-        y_min = max(peak_y - half_size, 0)
-        y_max = min(peak_y + half_size, image_data.shape[0])
-        image_data = image_data[y_min:y_max, x_min:x_max]
-
-    fig, ax = plt.subplots(figsize=(8, 8))
-
-    norm0 = simple_norm(image_data, stretch='linear', max_percent=99.0)
-    img = ax.imshow(image_data, origin='lower', cmap='gray', norm=norm0, alpha=0.5)
+# ------------------------------------------------------------------------------------------------------
+# geometry
+# ------------------------------------------------------------------------------------------------------
+def ms_geometry(vis: str) -> dict:
+    """{freq_hz (mean spw frequency), fmin_hz, fmax_hz, b_max (m, largest distance between the antennas with data),
+    dish (m, median DISH_DIAMETER), beam (arcsec, lambda / B_max), pb_fwhm (arcsec, 1.02 lambda / D), band}."""
+    from ..bands import bands_of_ms
+    with open_msmd(vis) as md:
+        freqs = np.array([float(np.mean(md.chanfreqs(s))) for s in range(md.nspw())])
+        used = set()
+        for scan in md.scannumbers():
+            used.update(int(a) for a in md.antennasforscan(int(scan)))
+    with open_table(os.path.join(vis, 'ANTENNA')) as tb:
+        pos = np.asarray(tb.getcol('POSITION'), dtype=float).T          # (nant, 3), ITRF metres
+        diam = np.asarray(tb.getcol('DISH_DIAMETER'), dtype=float)
+    idx = sorted(a for a in used if a < len(pos)) or list(range(len(pos)))
+    p = pos[idx]
+    b_max = float(np.max(np.linalg.norm(p[:, None, :] - p[None, :, :], axis=-1))) if len(p) > 1 else 0.0
+    d = diam[idx][diam[idx] > 0]
+    dish = float(np.median(d)) if d.size else 25.0
+    freq = float(np.mean(freqs))
+    lam = C_LIGHT / freq
     try:
-        norm = simple_norm(image_data, stretch='sqrt', asinh_a=0.02, vmin=min_contour_level,
-                           vmax=max_value)
-    except Exception:
-        # older astropy versions use min_cut/max_cut
+        band = '+'.join(bands_of_ms(vis))
+    except Exception:                                            # noqa: BLE001 - the band is informative only
+        band = ''
+    geom = {'freq_hz': freq, 'fmin_hz': float(freqs.min()), 'fmax_hz': float(freqs.max()), 'b_max': b_max,
+            'dish': dish, 'beam': lam / b_max * RAD2ASEC if b_max > 0 else float('nan'),
+            'pb_fwhm': 1.02 * lam / dish * RAD2ASEC, 'band': band}
+    log.info(f"  {os.path.basename(vis)}: band {band or '?'}, nu_mean {freq / 1e9:.3f} GHz, B_max {b_max / 1e3:.2f} km, "
+             f"dish {dish:.0f} m -> beam ~{geom['beam']:.3f}\", primary beam FWHM {geom['pb_fwhm'] / 60:.2f}'")
+    return geom
+
+
+def _even(n) -> int:
+    n = int(math.ceil(n))
+    return n + (n % 2)
+
+
+def plan_image(geom: dict, fov_pb_factor: float = 1.0, pix_per_beam: float = 5.0, max_imsize: int = 10240) -> dict:
+    """{cell (arcsec), imsize (px, even), taper (always '': no uv-taper), fov (arcsec)} for a geometry
+    (ms_geometry). Above max_imsize pixels the cell is coarsened to cover the field, without a uv-taper."""
+    fov = fov_pb_factor * geom['pb_fwhm']
+    cell = geom['beam'] / pix_per_beam
+    imsize = _even(fov / cell)
+    if imsize > max_imsize:
+        imsize = int(max_imsize)
+        cell = fov / imsize
+        log.info(f"  The field needs more than {max_imsize} px at beam/{pix_per_beam:g}: cell coarsened to "
+                 f"{cell:.4f}\" ({geom['beam'] / cell:.1f} px per beam, no uv-taper)")
+    plan = {'cell': cell, 'imsize': imsize, 'taper': '', 'fov': fov}
+    log.info(f"  Image: FOV {fov / 60:.2f}' ({fov_pb_factor:g} x PB FWHM), cell {cell:.4f}\", {imsize} x {imsize} px")
+    return plan
+
+
+# ------------------------------------------------------------------------------------------------------
+# what to image
+# ------------------------------------------------------------------------------------------------------
+def imaging_mss(ctx) -> list:
+    """The final split MSs of the target fields: those of this run (ctx.split_mss), else those on disk."""
+    from .statwt import existing_split_mss, target_split_mss
+    rec = ctx.split_mss.get('')
+    if rec is None:
+        rec = existing_split_mss(ctx, '')
+    return [ms for ms in target_split_mss(ctx, rec) if os.path.isdir(ms)]
+
+
+def _stem(ms: str) -> str:
+    b = os.path.basename(os.path.normpath(ms))
+    return b[:-3] if b.endswith('.ms') else b
+
+
+# ------------------------------------------------------------------------------------------------------
+# imagers
+# ------------------------------------------------------------------------------------------------------
+def image_wsclean(ctx, ms, plan, geom, wsclean):
+    """Image ``ms`` with WSClean; returns the product files (synphly.wsclean.output_names)."""
+    from .. import wsclean as ws
+    icfg = ctx.cfg.imaging
+    img_dir = os.path.join(os.path.dirname(os.path.abspath(ms)), 'images')
+    os.makedirs(img_dir, exist_ok=True)
+    prefix = os.path.join(img_dir, f'{_stem(ms)}.wsclean')
+    out = ws.output_names(prefix, int(icfg.nchan_out))
+    if os.path.exists(out['image']):
+        log.warning(f"Image {out['image']} exists. Will not image again (delete it to re-image).")
+        return out
+    tmp_base = icfg.wsclean_temp_dir or img_dir
+    tmp = os.path.join(tmp_base, f'wsclean_tmp_{uuid.uuid4().hex[:12]}')
+    os.makedirs(tmp, exist_ok=True)
+    runtime, sif = wsclean
+    try:
+        args = ws.wsclean_args(os.path.abspath(ms), prefix, plan, icfg, tmp, threads=icfg.threads,
+                               band=geom.get('band', ''))
+        cmd = ws.full_command(args, runtime, sif, binds=(os.path.dirname(os.path.abspath(ms)), img_dir, tmp))
+        ws.run_wsclean(cmd, os.path.join(ctx.paths.logs, f'wsclean_{_stem(ms)}.log'))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+def image_tclean(ctx, ms, plan, geom, _wsclean=None):
+    """Image ``ms`` with tclean (mtmfs, nterms 2, auto-multithresh), exported to FITS; returns the product files."""
+    icfg = ctx.cfg.imaging
+    img_dir = os.path.join(os.path.dirname(os.path.abspath(ms)), 'images')
+    os.makedirs(img_dir, exist_ok=True)
+    imagename = os.path.join(img_dir, f'{_stem(ms)}.tclean')
+    out = {'image': imagename + '.image.tt0.fits', 'pb_image': imagename + '.image.tt0.pbcor.fits',
+           'residual': imagename + '.residual.tt0.fits', 'model': '', 'psf': ''}
+    if os.path.exists(imagename + '.image.tt0'):
+        log.warning(f"Image {imagename}.image.tt0 exists. Will not image again (delete it to re-image).")
+    else:
+        tclean(vis=ms, imagename=imagename, field='', spw='', specmode='mfs', deconvolver='mtmfs', nterms=2,
+               scales=[0, 5, 20] if icfg.multiscale else [0], smallscalebias=0.75, gridder='standard',
+               imsize=int(plan['imsize']), cell=f"{plan['cell']:.6g}arcsec", weighting='briggs', robust=icfg.robust,
+               uvtaper=[f"{plan['taper']:.6g}arcsec"] if plan.get('taper') else [], niter=int(icfg.niter),
+               cycleniter=200, gain=0.1, usemask='auto-multithresh', sidelobethreshold=3.0, noisethreshold=6.0,
+               lownoisethreshold=4.0, minbeamfrac=0.2, growiterations=75, negativethreshold=0.0,
+               pblimit=-0.1, pbcor=bool(icfg.apply_primary_beam), datacolumn='data', interactive=False,
+               parallel=icfg.parallel, savemodel='none')
+    for ext, key in (('.image.tt0', 'image'), ('.image.tt0.pbcor', 'pb_image'), ('.residual.tt0', 'residual')):
+        if os.path.exists(imagename + ext) and not os.path.exists(out[key]):
+            exportfits(imagename=imagename + ext, fitsimage=out[key], velocity=True)
+    return out
+
+
+def run_imaging(ctx) -> list:
+    """Image the split target MSs (see module doc). Returns the image records (also in ctx.images)."""
+    icfg = ctx.cfg.imaging
+    mss = imaging_mss(ctx)
+    if not mss:
+        msg = ("Imaging: no split target MS found (fields/<target>/<target>*.calibrated.ms); the imaging step needs "
+               "the split step ([calibrate] do_split = true).")
+        log.warning(msg)
+        ctx.warnings.append(msg)
+        return []
+    wsclean = None
+    if icfg.imager == 'wsclean':
+        from ..wsclean import resolve_wsclean
+        wsclean = resolve_wsclean(icfg)
+        imager = image_wsclean
+    else:
+        imager = image_tclean
+    log.info(f"Imaging {len(mss)} target MS(s) with {icfg.imager}: " + ', '.join(os.path.basename(m) for m in mss))
+    records, errors = [], []
+    for ms in mss:
+        field = os.path.basename(os.path.dirname(os.path.abspath(ms)))
+        log.info(f" ++==>> Imaging {ms}")
         try:
-            norm = simple_norm(image_data, stretch='sqrt', asinh_a=0.02, min_cut=min_contour_level,
-                               max_cut=max_value)
-        except Exception:
-            norm = simple_norm(image_data, stretch='sqrt', asinh_a=0.02)
-
-    img = ax.imshow(image_data, origin='lower', cmap=cmap, norm=norm)
-
-    try:
-        levels_g = np.geomspace(2.0 * np.nanmax(image_data), 5 * mad_std_value, num_contours)
-        levels_low = np.asarray([4 * mad_std_value, 3 * mad_std_value])
-        levels_neg = np.asarray([-3]) * mad_std_value
-
-        contour_palette_ = ['#000000', '#444444', '#666666', '#EEEEEE',
-                            '#EEEEEE', '#FFFFFF']
-        if '_r' in cmap:
-            contour_palette = contour_palette_
+            geom = ms_geometry(ms)
+            plan = plan_image(geom, icfg.fov_pb_factor, icfg.pix_per_beam, icfg.max_imsize)
+            out = imager(ctx, ms, plan, geom, wsclean)
+        except Exception as e:                                   # noqa: BLE001 - collected and raised below
+            log.error(f"Imaging of {ms} failed: {type(e).__name__}: {e}")
+            errors.append(f"{os.path.basename(ms)}: {type(e).__name__}: {e}")
+            continue
+        rec = {'field': field, 'band': geom.get('band', ''), 'ms': ms, 'imager': icfg.imager,
+               'image': out['image'] if os.path.exists(out['image']) else '',
+               'pb_image': out['pb_image'] if os.path.exists(out['pb_image']) else '',
+               # the flat-noise residual (not -residual-pb): the rms of the map and the report is measured on it
+               'residual': out['residual'] if os.path.exists(out['residual']) else '',
+               'map': '', 'imsize': int(plan['imsize']), 'cell_arcsec': float(plan['cell']),
+               'taper_arcsec': plan['taper'] or None, 'fov_arcmin': plan['fov'] / 60.0,
+               'freq_ghz': geom['freq_hz'] / 1e9, 'rms_jy': None, 'peak_jy': None, 'beam_arcsec': None}
+        if rec['image']:
+            try:
+                from ..plotting.images import image_stats, plot_radio_map
+                if ctx.cfg.plotting.plot_backend != 'none':
+                    mapfile = os.path.join(ctx.paths.plots, 'imaging', f"{_stem(ms)}.{icfg.imager}_map.png")
+                    stats = plot_radio_map(rec['image'], rec['pb_image'], rec['residual'], mapfile,
+                                           title=f"{field} ({rec['band'] or '?'} band, {icfg.imager})")
+                    rec['map'] = mapfile
+                else:
+                    stats = image_stats(rec['image'], rec['pb_image'], rec['residual'])
+                rec.update(rms_jy=stats['rms_jy'], peak_jy=stats['peak_jy'], beam_arcsec=stats['beam_arcsec'])
+                log.info(f"  {field} {rec['band']}: rms {1e6 * stats['rms_jy']:.1f} uJy/beam, "
+                         f"peak {1e3 * stats['peak_jy']:.3g} mJy/beam" + (f", map {rec['map']}" if rec['map'] else ''))
+            except Exception as e:                               # noqa: BLE001 - the map is optional
+                log.warning(f"Could not make the map of {rec['image']}: {type(e).__name__}: {e}")
         else:
-            contour_palette = contour_palette_[::-1]
-
-        ax.contour(image_data, levels=levels_g[::-1], colors=contour_palette, linewidths=1.2)
-        ax.contour(image_data, levels=levels_low[::-1], colors='brown', linewidths=1.0)
-        ax.contour(image_data, levels=levels_neg, colors='k',
-                   linewidths=1.0, alpha=1.0)
-    except Exception as e:
-        log.warning(f" --==>> Could not plot contours for {imagename}: {e}")
-
-    divider = make_axes_locatable(ax)
-    cax = divider.append_axes("right", size="5%", pad=0.05)
-    cbar = fig.colorbar(img, cax=cax)
-    cbar.set_label('Intensity [Jy/beam]')
-    cbar.formatter = CustomFormatter(factor=1000, useMathText=True)
-    cbar.update_ticks()
-    ax.set_xlabel(r'Pixel $x$')
-    ax.set_ylabel(r'Pixel $y$')
-    ax.grid(False)
-    plt.savefig(imagename.replace('.fits', '') + '_map.jpg', dpi=600,
-                bbox_inches='tight')
-    plt.clf()
-    plt.close()
+            errors.append(f"{os.path.basename(ms)}: no image was written ({out['image']})")
+        records.append(rec)
+    done = {r['ms'] for r in records}
+    ctx.images = [r for r in (getattr(ctx, 'images', None) or []) if r.get('ms') not in done] + records
+    if errors:
+        raise RuntimeError(f"Imaging failed for {len(errors)} of {len(mss)} MS(s):\n  - " + '\n  - '.join(errors))
+    return records

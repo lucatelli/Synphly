@@ -2,8 +2,9 @@
 The Synphly pipeline: an ordered registry of steps (the v0.5 ``main.py`` order) with explicit state.
 
     STEPS = set_working_dir, load_data, ms_info, pre_flagging, tfcrop_raw, manual_flagging, run_aoflagger,
-            average, intent_flagging, initial_corrections, flux_scale_setjy, select_refant, bandpass_1, gains_1,
-            apply_science_1, bandpass_2, gains_2, apply_science_2, statwt, flag_science, split, imaging
+            average, intent_flagging, rfi_census, initial_corrections, flux_scale_setjy, select_refant, bandpass_1,
+            gains_1,
+            apply_science_1, bandpass_2, gains_2, apply_science_2, flag_science, split, statwt, imaging
 
 Each step is enabled by its v0.5 ``do_*`` config switch (``Step.enabled``). Every step is run through
 ``_step()``, which records ``ctx.steps[name] = {status, start, end, duration_s, error}`` and saves
@@ -29,7 +30,7 @@ from datetime import datetime
 from typing import Callable
 
 from .context import Context
-from .logs import absolutize_config_paths, run_directory, setup_logging, write_resolved_config
+from .logs import absolutize_config_paths, log_position, run_directory, setup_logging, write_resolved_config
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,9 @@ def _step(ctx, name, func, *args, optional=False, **kwargs):
     rec = {'status': 'running', 'start': t0.isoformat(timespec='seconds'), 'end': None, 'duration_s': None,
            'error': None}
     ctx.steps[name] = rec
+    # a re-run of a step replaces its log events of earlier runs
+    ctx.events = [e for e in (getattr(ctx, 'events', None) or []) if e.get('step') != name]
+    pos0 = log_position()
     ctx.current_step = name
     log.info(f"==== Step {name} ====")
     try:
@@ -59,6 +63,7 @@ def _step(ctx, name, func, *args, optional=False, **kwargs):
         rec.update(status='failed', end=_now(), duration_s=round((datetime.now() - t0).total_seconds(), 1),
                    error=f"{type(e).__name__}: {e}")
         log.critical(f"Exception {e} in step {name}")
+        _log_span(rec, pos0)
         _save(ctx)
         if optional:
             return None
@@ -66,8 +71,16 @@ def _step(ctx, name, func, *args, optional=False, **kwargs):
     finally:
         ctx.current_step = ''
     rec.update(status='done', end=_now(), duration_s=round((datetime.now() - t0).total_seconds(), 1))
+    _log_span(rec, pos0)
     _save(ctx)
     return result
+
+
+def _log_span(rec, pos0):
+    """rec['log'] = the synphly log file and byte span of the step (shown per step in the run report)."""
+    pos1 = log_position()
+    if pos0 and pos1 and pos0[0] == pos1[0]:
+        rec['log'] = {'file': pos1[0], 'start': pos0[1], 'end': pos1[1]}
 
 
 def _save(ctx):
@@ -149,6 +162,11 @@ def _intent_flagging(ctx):
     intent_flagging(ctx, vis=ctx.vis_for_cal)
 
 
+def _rfi_census(ctx):
+    from .steps.rficensus import run_census
+    run_census(ctx, ctx.vis_for_cal, mode=ctx.cfg.flagging.rfi_census)
+
+
 def _initial_corrections(ctx):
     from .steps.initial_corrections import initial_corrections
     log.info("Correcting antenna pos, gaincurves, sys power and atmospheric corrections")
@@ -175,8 +193,11 @@ def _bandpass(i):
         if not ctx.init_tables:
             log.warning("No a-priori (initial_corrections) tables in the state: the bandpass is solved without "
                         "antpos/gaincurve/opacity corrections.")
+        from .steps.flagcascade import snapshot
         calwt = ctx.cfg.calibrate.calwt_1st if i == 1 else ctx.cfg.calibrate.calwt_2nd
+        snapshot(ctx, f'before_bandpass_{i}', i)
         bandpass_cal(ctx, i=i, calwt=calwt)
+        snapshot(ctx, f'bandpass_{i} (applycal to the bandpass calibrator)', i)
         _plots.flag_stats(ctx)
     return run
 
@@ -185,6 +206,7 @@ def _gains(i):
     def run(ctx):
         from .steps import _plots
         from .steps.autoflag import clip_data, flag_calibrators
+        from .steps.flagcascade import snapshot
         from .steps.gains import cal_phases_amplitudes
         cfg = ctx.cfg
         fl = cfg.flagging
@@ -194,12 +216,15 @@ def _gains(i):
         cal_phases_amplitudes(ctx, transfer['gaintable'], transfer['gainfield'],
                               transfer=cfg.sources.transfer, reference=cfg.sources.reference,
                               calwt=calwt, i=i)
+        snapshot(ctx, f'applycal_cals_{i}', i)
         flag_calibrators(ctx, i=i)
+        snapshot(ctx, f'cal_{fl.cals_flag_mode_strategy}_{i}', i)
         # v0.5: clip only after the 1st gain calibration (not after the 2nd)
         if i == 1 and fl.do_clip_data:
             clip_data(ctx, vis=ctx.vis_for_cal, field=ctx.calibrators_all,
                       clipminmax=[fl.clipmin, fl.clipmax],
                       datacolumn='corrected')
+            snapshot(ctx, f'clip_corrected_{i}', i)
         _plots.visibilities(ctx, ctx.vis_for_cal, stage='after',
                             kind=f'after_apply_calibration_and_flag_iter_{i}',
                             FIELDS=_plots.plot_fields(ctx, ctx.calibrators_all_arr))
@@ -215,6 +240,19 @@ def _apply_science(i):
         calwt = ctx.cfg.calibrate.calwt_1st if i == 1 else ctx.cfg.calibrate.calwt_2nd
         transfer = _apply_list(ctx, i, 'transfer')
         gt = _gain_tables(ctx, i)
+        if i > 1 and ctx.cfg.calibrate.reset_target_flags_pass2:
+            from .steps.flagversions import flag_version_exists, restore_field_flags
+            prev = f'before_applycal_science_{i - 1}'
+            if flag_version_exists(ctx.vis_for_cal, prev):
+                n = restore_field_flags(ctx.vis_for_cal, prev, ctx.target_fields_arr)
+                log.info(f"Restored the target flags from '{prev}' ({n} rows): flags from the pass-{i - 1} "
+                         f"solutions are not carried over.")
+            else:
+                log.warning(f"Flag version '{prev}' not found: the targets keep their pass-{i - 1} flags.")
+        mode = gt.get('spectrum_mode', 'fluxscale_table')
+        if mode != ctx.cfg.fluxscale.spectrum_mode:
+            raise PipelineError(f"The gain tables of pass {i} were made with spectrum_mode = '{mode}', the config "
+                                f"has '{ctx.cfg.fluxscale.spectrum_mode}'. Re-run from gains_{i}.")
         apply_cal_to_science(ctx, vis=ctx.vis_for_cal,
                              gain_tables_to_apply_science_final=gt['to_apply_science'],
                              gainfield_bandpass_apply_final=transfer['gainfield'],
@@ -224,13 +262,23 @@ def _apply_science(i):
                             extra_plot=False, FIELDS=_plots.plot_fields(ctx, ctx.target_fields_arr))
         if i == 1:
             split_fields(ctx, ctx.vis_for_cal, iter='_1')
+            if ctx.cfg.calibrate.do_run_statwt:
+                from .steps.statwt import statwt_split_targets
+                statwt_split_targets(ctx, iter='_1')
         _plots.flag_stats(ctx)
     return run
 
 
 def _statwt(ctx):
-    from .steps.statwt import run_statwt
-    run_statwt(ctx, vis=ctx.vis_for_cal)
+    from .steps.statwt import run_statwt_on_calibrated_ms, statwt_split_targets
+    if ctx.cfg.calibrate.do_split or '' in ctx.split_mss:
+        # never fall back to the calibrated MS here: its weights would not come back with a fresh split
+        if not statwt_split_targets(ctx, iter=''):
+            msg = "statwt: no split target MS found in fields/; nothing re-weighted."
+            log.warning(msg)
+            ctx.warnings.append(msg)
+        return
+    run_statwt_on_calibrated_ms(ctx, ctx.vis_for_cal)
 
 
 def _flag_science(ctx):
@@ -249,10 +297,8 @@ def _split(ctx):
 
 
 def _imaging(ctx):
-    from .steps.imaging import run_imaging_tclean
-    from .steps.ms_info import field_names
-    # the split directories and the split MSs are named after the field NAME (as v0.5)
-    run_imaging_tclean(ctx, field_names(ctx, ctx.target_fields_arr))
+    from .steps.imaging import run_imaging
+    run_imaging(ctx)
 
 
 # ======================================================================================================
@@ -293,12 +339,15 @@ STEPS = (
          doc='flagdata(mode=list) with the manual flag file'),
     Step('run_aoflagger', _run_aoflagger, lambda c: _fl(c) and c.flagging.use_aoflagger,
          'flagging.do_flagging + use_aoflagger', requires=('fields',), optional=True, group='flagging',
-         doc='AOFlagger (singularity or native); a failure does not stop the run'),
+         doc='AOFlagger (singularity or native; UNTESTED); a failure does not stop the run'),
     Step('average', _average, lambda c: c.average.do_average, 'average.do_average', requires=('fields',),
          produces=('vis_for_cal',), doc='time/channel averaging into <vis>.avg.ms (reused if it exists)'),
     Step('intent_flagging', _intent_flagging, lambda c: c.flagging.do_intent_flagging,
          'flagging.do_intent_flagging', requires=('fields',),
          doc='re-apply the pointing/UNSPECIFIED/SYSTEM_CONFIGURATION intent flags to the MS being calibrated'),
+    Step('rfi_census', _rfi_census, lambda c: c.flagging.rfi_census != 'off', 'flagging.rfi_census',
+         requires=('fields',), optional=True,
+         doc='pre-calibration RFI census: report (default) or apply masks for at-risk spws'),
     Step('initial_corrections', _initial_corrections, lambda c: c.calibrate.do_initial_cal,
          'calibrate.do_initial_cal', requires=('fields',), produces=('init_tables',),
          doc='antenna positions, gain curve, opacity tables'),
@@ -313,7 +362,7 @@ STEPS = (
          produces=('gains_1',), doc='gain chain + fluxscale + calibrator applycal/flagging, pass 1'),
     Step('apply_science_1', _apply_science(1), lambda c: c.calibrate.do_apply_science_1st_run,
          'calibrate.do_apply_science_1st_run', requires=('fields', 'transfer_1', 'gains_1'),
-         doc='applycal to the targets + split (_1), pass 1'),
+         doc='applycal to the targets + split (_1) (+ statwt of the target _1 MSs), pass 1'),
     Step('bandpass_2', _bandpass(2), lambda c: c.calibrate.do_bandpass_2nd_run, 'calibrate.do_bandpass_2nd_run',
          requires=('fields', 'ref_antenna'), produces=('transfer_2',), doc='bandpass chain, pass 2'),
     Step('gains_2', _gains(2), lambda c: c.calibrate.do_gain_calibration_2nd_run,
@@ -322,14 +371,14 @@ STEPS = (
     Step('apply_science_2', _apply_science(2), lambda c: c.calibrate.do_apply_science,
          'calibrate.do_apply_science', requires=('fields', 'transfer_2', 'gains_2'),
          doc='applycal to the targets, pass 2'),
-    Step('statwt', _statwt, lambda c: c.calibrate.do_run_statwt, 'calibrate.do_run_statwt',
-         requires=('fields',), doc='statwt on the corrected data'),
     Step('flag_science', _flag_science, lambda c: c.calibrate.do_flag_science, 'calibrate.do_flag_science',
          requires=('fields',), doc='rflag/tfcrop on the targets'),
     Step('split', _split, lambda c: c.calibrate.do_split, 'calibrate.do_split', requires=('fields',),
          doc='split every field into <wd>/fields/<name>/'),
+    Step('statwt', _statwt, lambda c: c.calibrate.do_run_statwt, 'calibrate.do_run_statwt',
+         requires=('fields',), doc='statwt on the split target MSs (the pass-1 *_1 ones in apply_science_1)'),
     Step('imaging', _imaging, lambda c: c.imaging.do_imaging, 'imaging.do_imaging', requires=('fields',),
-         doc='quick-look tclean of the split targets'),
+         doc='WSClean (or tclean) images of the split targets + radio maps'),
 )
 STEP_NAMES = tuple(s.name for s in STEPS)
 _BY_NAME = {s.name: s for s in STEPS}
@@ -465,6 +514,8 @@ def _run_steps(ctx, cfg, to_run):
     ran_flagging = False
     for idx, s in enumerate(to_run):
         _step(ctx, s.name, s.run, ctx, optional=s.optional)
+        if cfg.report.refresh_each_step and idx + 1 < len(to_run):
+            _report(ctx, 'running', quiet=True)
         if s.group == 'flagging':
             ran_flagging = True
         nxt = to_run[idx + 1] if idx + 1 < len(to_run) else None
@@ -475,11 +526,11 @@ def _run_steps(ctx, cfg, to_run):
             ran_flagging = False
 
 
-def _report(ctx, status, error=None):
-    """Write run_report.json/.md (best effort: a report failure never hides the run result)."""
+def _report(ctx, status, error=None, quiet=False):
+    """Write the run report (best effort: a report failure never hides the run result)."""
     try:
         from .reporting.summary import write_report
-        write_report(ctx, status=status, error=error)
+        write_report(ctx, status=status, error=error, quiet=quiet)
     except Exception as e:   # noqa: BLE001 - the report is optional
         log.warning(f"Could not write the run report: {type(e).__name__}: {e}")
 
@@ -513,9 +564,8 @@ def dry_run(cfg, from_step=None, only=None, force=None) -> str:
         fm = FieldModel.from_dict(ctx.field_model)
         lines.append(f"Field roles (from {ctx.state_file}):")
     else:
-        vis = ctx.vis_for_cal or ctx.vis
-        if cfg.globals.do_hanning and os.path.exists(vis.replace('.ms', '_hs.ms')):
-            vis = vis.replace('.ms', '_hs.ms')
+        from .steps.import_data import existing_cal_ms
+        vis = ctx.vis_for_cal if ctx.vis_for_cal and ctx.vis_for_cal != ctx.vis else existing_cal_ms(cfg, ctx.vis)
         if os.path.exists(vis):
             # (first CASA import writes a casa-*.log into the cwd: keep it out of the launch directory)
             rundir = ctx.paths.logs if os.path.isdir(ctx.paths.working_directory) else tempfile.gettempdir()

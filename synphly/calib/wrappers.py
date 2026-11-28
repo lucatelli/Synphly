@@ -36,10 +36,13 @@ def task_name(task) -> str:
 
 
 def _solve(ctx, task, kind, call_kwargs, caltable, gaintables, i, table_stage, solint, field, gainfields,
-           flag_fp):
-    """Registry + reuse policy + solve + solution check for one table. Returns the CalTable record."""
+           flag_fp, extra_params=None):
+    """Registry + reuse policy + solve + solution check for one table. Returns the CalTable record.
+    extra_params: additional inputs for the table hash that are not task arguments (e.g. the MODEL_DATA
+    spectrum the table is solved against); not passed to the task."""
     params = {'task': task_name(task)}
     params.update({k: v for k, v in call_kwargs.items() if k not in ('caltable',)})
+    params.update(extra_params or {})
     rec = reg.new_record(ctx, caltable, kind, params, gaintables=gaintables, stage=table_stage,
                          iteration=i, solint=solint, fields=field, gainfields=gainfields,
                          vis=call_kwargs['vis'], flag_fp=flag_fp)
@@ -89,7 +92,7 @@ def run_bandpass(vis, calibration_dir, field, scan,
 def run_gaincal(vis, calibration_dir, field, scan,
                 refant, spw, calmode, solint, minsnr,
                 gaintype, gaintables, i, table_stage, combine='', gainfield=None,
-                refantmode='strict', ctx=None, flag_fp=None):
+                refantmode='strict', ctx=None, flag_fp=None, extra_params=None):
     """
     Solve a gaincal table and return ``gaintables + [caltable]``.
 
@@ -97,6 +100,7 @@ def run_gaincal(vis, calibration_dir, field, scan,
     effectively did: v0.5 accepted ``solnorm``/``normtype`` here but never forwarded them, 03 bug 8). Do not
     normalise these tables: fluxscale derives the flux densities from the amplitude gains of the
     ``allcal_ap_*`` tables, and solnorm=True would make it return ~1 for every field.
+    extra_params: see ``_solve``.
     """
     if gainfield is None:
         gainfield = []
@@ -113,7 +117,7 @@ def run_gaincal(vis, calibration_dir, field, scan,
                   solnorm=False,   # never normalise: solnorm=True on the ap tables breaks fluxscale (03 bug 8)
                   gaintable=gaintables, gainfield=gainfield)
         _solve(ctx, gaincal, gaintype if gaintype == 'K' else 'G', kw, caltable, gaintables, i, table_stage,
-               solint, field, gainfield, flag_fp)
+               solint, field, gainfield, flag_fp, extra_params=extra_params)
         _gaintables_temp = gaintables.copy()
         _gaintables_temp.append(caltable)
         return _gaintables_temp

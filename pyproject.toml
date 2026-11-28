@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "A CASA pipeline for VLA/EVLA continuum calibration, plotting and basic imaging"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "matplotlib", "casatools", "casatasks"]
+dependencies = ["numpy", "scipy", "matplotlib", "astropy", "casatools", "casatasks"]
 
 [project.optional-dependencies]
 plotms = ["casaplotms"]
@@ -22,6 +22,9 @@ version = {attr = "synphly.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["synphly*"]
+
+[tool.setuptools.package-data]
+synphly = ["reporting/assets/*.css", "reporting/assets/*.js"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

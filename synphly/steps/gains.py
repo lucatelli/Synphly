@@ -14,7 +14,7 @@ from ..calib import tables as reg
 from ..calib.tables import flag_fingerprint
 from ..calib.wrappers import get_chan_spws_map, run_gaincal
 from ..casa import applycal, flagdata, fluxscale, open_msmd, setjy
-from . import _plots
+from . import _plots, fluxboot, phasepath, phasetransfer
 from .autoflag import record_flags, report_flag
 from .flagversions import save_flag_version
 from .bandpass import require_refant
@@ -134,6 +134,8 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
     _plots.caltable(ctx, gain_tables_phases_dict['allcals_p_short'],
                     table_type=str(i) + table_stage_all_p_short + c.all_solint_short_p,
                     xaxis='time', yaxis='phase')
+    # diagnostic: phase decorrelation of the targets between phase-calibrator visits (reads this table only)
+    phasetransfer.diagnose(ctx, gain_tables_phases_dict['allcals_p_short'], vis_for_cal, i)
 
     # Longer phase solutions for all calibrators: usually the ones transferred to the science sources.
     table_stage_all_p_inf = '_allcal_p_inf_'
@@ -153,6 +155,10 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
     _plots.caltable(ctx, gain_tables_phases_dict['allcals_p_inf'],
                     table_type=str(i) + table_stage_all_p_inf + c.all_solint_long_p,
                     xaxis='time', yaxis='phase')
+    # the table the targets get: a dense copy when per-spw interpolation between two visits would go the wrong
+    # way round (path change beyond half a wavelength in part of the band), else the table itself
+    gain_tables_phases_dict['allcals_p_inf_science'] = phasepath.densify_phase_table(
+        ctx, gain_tables_phases_dict['allcals_p_inf'], vis_for_cal, i)
 
     # Amplitude solutions for the complex calibrators with a short solution interval (should not be
     # smaller than 32s), using the short phase solutions. (v0.5 never overwrote these; reuse now follows cfg.pipeline.reuse_tables)
@@ -218,11 +224,11 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
         for _fluxfile in [fluxtable_short, listfluxfile_short, fluxtable, listfluxfile]:
             _remove(_fluxfile)
 
-        fluxscale(vis=vis_for_cal,
-                  caltable=gain_tables_phases_dict['allcals_ap_short'],
-                  fluxtable=fluxtable_short, reference=reference,
-                  transfer=transfer, incremental=incremental,
-                  listfile=listfluxfile_short, fitorder=flux_fitorder)
+        flux_short = fluxscale(vis=vis_for_cal,
+                               caltable=gain_tables_phases_dict['allcals_ap_short'],
+                               fluxtable=fluxtable_short, reference=reference,
+                               transfer=transfer, incremental=incremental,
+                               listfile=listfluxfile_short, fitorder=flux_fitorder)
 
         flux_bp = fluxscale(vis=vis_for_cal,
                             caltable=gain_tables_phases_dict['allcals_ap_inf'],
@@ -267,10 +273,59 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
     gain_tables_phases_dict['allcals_ap_fluxscale'] = fluxtable
     gain_tables_phases_dict['allcals_ap_fluxscale_short'] = fluxtable_short
 
-    flux_phase_cals_scaled = setjy(vis=vis_for_cal, field=calibrators_all,
-                                   scalebychan=True, standard='fluxscale',
-                                   usescratch=True,
-                                   fluxdict=flux_bp)
+    fluxboot_mode = ctx.cfg.fluxscale.spectrum_mode == 'fluxboot'
+    fb = None
+    if not fluxboot_mode and i == 1:
+        from ..bands import bands_of_ms
+        try:
+            _bands = bands_of_ms(vis_for_cal)
+        except Exception:
+            _bands = {}
+        if len(_bands) > 1:
+            msg = (f"spectrum_mode = 'fluxscale_table' with {len(_bands)} receiver bands ({', '.join(_bands)}): "
+                   f"one fluxscale fitorder ({ctx.cfg.fluxscale.fitorder}) covers all bands; "
+                   f"spectrum_mode = 'fluxboot' fits a smooth spectrum over (or per) band.")
+            log.warning(msg)
+            ctx.warnings.append(msg)
+    if fluxboot_mode:
+        # Fit a smooth spectrum to the per-spw fluxscale fluxes and set it as the model of the transfer fields
+        # (setjy manual), then re-solve the amplitude gains against it (steps/fluxboot.py).
+        fb = fluxboot.bootstrap(ctx, vis_for_cal, flux_short, flux_bp, i)
+        flux_phase_cals_scaled = fb['setjy']
+        extra = {'spectrum_mode': 'fluxboot', 'model': fb['signature']}
+        # Both amplitude tables use the SHORT phase solutions as prior: with the per-scan (inf) phases the
+        # phase drift within a scan decorrelates the amplitudes solved over the scan (low by ~2x at K band).
+        table_stage_all_ap_short_fb = '_allcal_ap_short_fb_'
+        gain_tables_phases_dict['allcals_ap_short_fluxboot'] = run_gaincal(
+            vis=vis_for_cal, calibration_dir=caldir, field=calibrators_all, combine='',
+            gaintables=gaintables_temp_calibrators_p_short, gainfield=gainfield_bandpass_apply + [''],
+            scan='', refant=ref_antenna, spw=spw_central, calmode='ap', gaintype='G',
+            solint=c.all_solint_short_ap, ctx=ctx, flag_fp=flag_fp, i=i,
+            table_stage=table_stage_all_ap_short_fb, minsnr=minsnr, extra_params=extra)[-1]
+        table_stage_all_ap_inf_fb = '_allcal_ap_inf_fb_'
+        # all_ap_inf_per_scan: one solution per scan (combine='') instead of one for the whole observation
+        gain_tables_phases_dict['allcals_ap_inf_fluxboot'] = run_gaincal(
+            vis=vis_for_cal, calibration_dir=caldir, field=calibrators_all,
+            combine='' if c.all_ap_inf_per_scan else 'scan',
+            gaintables=gaintables_temp_calibrators_p_short, gainfield=gainfield_bandpass_apply + [''],
+            scan='', refant=ref_antenna, spw=spw_central, calmode='ap', gaintype='G',
+            solint=c.all_solint_inf_ap, ctx=ctx, flag_fp=flag_fp, i=i,
+            table_stage=table_stage_all_ap_inf_fb, minsnr=minsnr, extra_params=extra)[-1]
+        for _key, _stage, _solint in (('allcals_ap_short_fluxboot', table_stage_all_ap_short_fb,
+                                       c.all_solint_short_ap),
+                                      ('allcals_ap_inf_fluxboot', table_stage_all_ap_inf_fb, c.all_solint_inf_ap)):
+            tt = str(i) + _stage + _solint
+            _plots.caltable(ctx, gain_tables_phases_dict[_key], table_type=tt, xaxis='time', yaxis='phase')
+            _plots.caltable(ctx, gain_tables_phases_dict[_key], table_type=tt, xaxis='time', yaxis='amp')
+    else:
+        flux_phase_cals_scaled = setjy(vis=vis_for_cal, field=calibrators_all,
+                                       scalebychan=True, standard='fluxscale',
+                                       usescratch=True,
+                                       fluxdict=flux_bp)
+
+    # diagnostic: the per-spw bootstrap per antenna and per scan (reads the ap_short table only)
+    _plots.bootstrap_breakdown(ctx, gain_tables_phases_dict['allcals_ap_short'], vis_for_cal, i,
+                               models=fb['models'] if fluxboot_mode else None)
 
     tt = str(i) + table_stage_all_ap_short + c.all_solint_short_ap + '_flux_scale'
     _plots.caltable(ctx, fluxtable_short, table_type=tt, xaxis='time', yaxis='phase')
@@ -284,19 +339,32 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
     try:
         fm = field_model(ctx)
         names_by_id = {str(fid): fm.records[fid].name for fid in fm.ids('phase')}
-        fluxdict = {k: v for k, v in (flux_phase_cals_scaled or {}).items() if k in names_by_id}
+        if fluxboot_mode:
+            # per-spw fluxscale fluxes with the fluxboot fit
+            fluxdict = {k: v for k, v in fb['_fitdict'].items() if k in names_by_id}
+        else:
+            fluxdict = {k: v for k, v in (flux_phase_cals_scaled or {}).items() if k in names_by_id}
         _plots.bootstrap_fluxes(ctx, fluxdict, names_by_id,
                                 os.path.join(ctx.paths.plots, 'phasecals_flux_density_bootstrap.pdf'),
                                 spw_freqs_hz=spw_mean_freqs(vis_for_cal))
     except Exception as e:
         log.warning(f"Flux plot not generated due to: {e}")
 
-    if incremental:
+    if fluxboot_mode:
+        if incremental:
+            log.warning("fluxscale.incremental is ignored with spectrum_mode = 'fluxboot'")
+        gain_tables_ampphase_for_all_cals = [gain_tables_phases_dict['allcals_p_short'],
+                                             gain_tables_phases_dict['allcals_ap_short_fluxboot']
+                                             ]
+        gain_tables_ampphase_for_science = [gain_tables_phases_dict['allcals_p_inf_science'],
+                                            gain_tables_phases_dict['allcals_ap_inf_fluxboot']
+                                            ]
+    elif incremental:
         gain_tables_ampphase_for_all_cals = [gain_tables_phases_dict['allcals_p_short'],
                                              gain_tables_phases_dict['allcals_ap_short'],
                                              gain_tables_phases_dict['allcals_ap_fluxscale']
                                              ]
-        gain_tables_ampphase_for_science = [gain_tables_phases_dict['allcals_p_inf'],
+        gain_tables_ampphase_for_science = [gain_tables_phases_dict['allcals_p_inf_science'],
                                             gain_tables_phases_dict['allcals_ap_inf'],
                                             gain_tables_phases_dict['allcals_ap_fluxscale']
                                             ]
@@ -304,7 +372,7 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
         gain_tables_ampphase_for_all_cals = [gain_tables_phases_dict['allcals_p_short'],
                                              gain_tables_phases_dict['allcals_ap_fluxscale']
                                              ]
-        gain_tables_ampphase_for_science = [gain_tables_phases_dict['allcals_p_inf'],
+        gain_tables_ampphase_for_science = [gain_tables_phases_dict['allcals_p_inf_science'],
                                             gain_tables_phases_dict['allcals_ap_fluxscale']
                                             ]
 
@@ -330,6 +398,10 @@ def cal_phases_amplitudes(ctx, gaintables_apply_BP, gainfield_bandpass_apply, i=
                                    to_apply_science=list(gain_tables_to_apply_science))
     ctx.fluxes[str(i)] = {'fluxscale': flux_bp, 'setjy': flux_phase_cals_scaled,
                           'fitorder': flux_fitorder, 'reference': reference, 'transfer': transfer}
+    if fluxboot_mode:
+        ctx.gain_tables[str(i)]['spectrum_mode'] = 'fluxboot'
+        ctx.fluxes[str(i)]['fluxscale_short'] = flux_short
+        ctx.fluxes[str(i)]['fluxboot'] = fluxboot.state_record(fb)
     gainfield_by_field = {}
     lists = ctx.apply_lists.setdefault(str(i), {})
     lists['cal'] = {'gaintable': list(gain_tables_to_apply_all_cals),

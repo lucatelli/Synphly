@@ -1,0 +1,69 @@
+# Synphly config for 21B-300.sb40114513.eb41224265.59608.16210284722
+# Made by `synphly init`. The keys you normally need, and the defaults most often changed, are written here with
+# their default values; every other key takes the default of configs/template.toml (all keys, with explanations:
+# docs/config_reference.md). To change one of those, copy it from the template into this file, under the same
+# [section].
+#
+# Next steps:
+#   1. synphly prepare configs/datasets/21B-300.sb40114513.eb41224265.59608.16210284722.toml        import the data, write the listobs, show the fields and suggested roles
+#   2. edit [sources] below if needed (prepare prints a ready-to-paste block)
+#   3. synphly run configs/datasets/21B-300.sb40114513.eb41224265.59608.16210284722.toml --dry-run  check the steps and the field roles (read-only)
+#   4. synphly run configs/datasets/21B-300.sb40114513.eb41224265.59608.16210284722.toml
+
+[globals]
+experiment_name = "21B-300.sb40114513.eb41224265.59608.16210284722"  # the MS is <working_directory>/<experiment_name>.ms
+working_directory = "/media/sagauga/void/astronomical-data/GJ393/VLA_B_L_S_C_X/21B-300.sb40114513.eb41224265.59608.16210284722/21B-300.sb40114513.eb41224265.59608.16210284722_Sy_v8/"
+asdm_file = "/media/sagauga/void/astronomical-data/GJ393/VLA_B_L_S_C_X/21B-300.sb40114513.eb41224265.59608.16210284722/21B-300.sb40114513.eb41224265.59608.16210284722"  # used only if the MS does not exist yet
+hanning_mode = "auto"                   # Hanning smoothing: auto (L and S band) | on | off
+science_spws = "auto"                   # auto: leave out spws only in setup scans | all | e.g. "2~65" (ids of the imported MS)
+
+[sources]
+# Comma-separated field NAMES or IDs. Leave empty to take them from the scan intents.
+# `synphly prepare` shows what the intents give and which IDs are dropped (pointing scans, setup scans, ...).
+flux_calibrator = ""
+bandpass_calibrator = ""
+phase_calibrator = ""
+target = ""
+# fluxscale field IDs; empty = flux calibrator (reference) and all calibrators (transfer)
+transfer = ""
+reference = ""
+# Optional, if a target must use a specific phase calibrator (default: the closest in time):
+# phasecal_for_target = { "TARGET_NAME" = "PHASECAL_NAME" }
+
+[flagging]
+manual_file = ""                        # file of flagdata commands applied before calibration; empty = none
+use_aoflagger = false                   # AOFlagger on the raw data (also set aoflagger_sif / aoflagger_strategy)
+edge_channel_flag_frac_cals = 0.06      # fraction of channels flagged at each spw edge, calibrators
+edge_channel_flag_frac_science = 0.03   # same for the targets
+quack_interval_beg = 1.0                # seconds flagged at the start of every scan
+cals_flag_mode_strategy = "rflag"       # autoflag of the calibrated calibrators: rflag | tfcrop | none
+science_flag_mode_strategy = "rflag"    # autoflag of the calibrated targets: rflag | tfcrop | none
+do_clip_data = true                     # clip the calibrators outside [clipmin, clipmax] Jy after pass 1
+clipmin = 0.0
+clipmax = 50.0                          # Jy; RAISE it if a calibrator is brighter than this
+
+[average]
+do_average = true                       # average after flagging (into <ms>.avg.ms; reused if it exists)
+time_avg = true
+timebin_avg = "6s"                      # time bin; keep it short in the A/B configurations (time smearing)
+channel_avg = false
+chan_out_avg = 32                       # OUTPUT channels per spw (not the averaging factor)
+
+[calibrate]
+band = ""                               # L S C X U(=Ku) K A(=Ka) Q; empty = per spw, from the spw name or frequency
+do_rq_correction = false                # requantizer gains; off on purpose (problems on many datasets)
+refant = "None"                         # "None" = automatic; or a list such as "ea12,ea13,ea02"
+minsnr = 3.0                            # minimum SNR of the gain solutions on the calibrators
+all_solint_short_p = "18s"              # short phase solint on the calibrators (CASA solint)
+all_solint_short_ap = "36s"             # short amplitude+phase solint on the calibrators
+do_split = true                         # split every calibrated field into <wd>/fields/<name>/
+
+[fluxscale]
+spectrum_mode = "fluxboot"              # fluxboot: smooth spectrum fit | fluxscale_table: per-spw table (v0.5)
+fluxboot_band_mode = "joint"            # several receiver bands: joint (one spectrum) | per_band
+fluxboot_band_tolerance = 0.05          # joint: a band off the joint model by more than this gets its own model
+fluxboot_max_order = 3                  # highest order of the log S - log nu polynomial
+fluxboot_opacity_term = "auto"          # auto: fit out the residual opacity (K/Ka/Q) | off
+
+[imaging]
+do_imaging = false                      # quick-look tclean of the targets (experimental)

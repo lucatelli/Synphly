@@ -27,6 +27,11 @@ def apply_cal_to_science(ctx, vis, gain_tables_to_apply_science_final,
     ``[sources] phasecal_for_target`` mapping). A target without a phase calibrator falls back to 'nearest'
     with a warning.
 
+    v0.8 (band switching): when a target uses another phase calibrator in some receiver band
+    (``ctx.phasecal_for_target_band``, e.g. 20B-279: L band with J1035+5628, S and C with J1127+5650), applycal is
+    run once per calibrator with ``spw=<spws of its bands>``; with one calibrator for all bands (single band, or
+    one phase calibrator for every band) it is the single call above.
+
     The flags are saved as 'before_applycal_science_{i}' (v0.5 saved 'before_applycal_science' in both passes, so
     pass 2 overwrote the pass-1 version; nothing restores it).
     """
@@ -50,18 +55,25 @@ def apply_cal_to_science(ctx, vis, gain_tables_to_apply_science_final,
             log.warning(msg)
             ctx.warnings.append(msg)
             phasecal = 'nearest'
-        gainfields_final = (gainfield_bandpass_apply_final +
-                            [phasecal] * len(gain_tables_ampphase_for_science_final))
-        gainfield_by_target[str(target_id)] = list(gainfields_final)
-        log.info(f"Applying calibration to: {target_id} (phase calibrator {phasecal})")
-        log.info(f"Gaintables: {gain_tables_to_apply_science_final}")
-        log.info(f"Gainfields: {gainfields_final}")
-        applycal(vis=vis,
-                 field=ctx.target_fields_arr[n],
-                 gaintable=gain_tables_to_apply_science_final,
-                 flagbackup=False,
-                 applymode=ctx.cfg.calibrate.science_applymode,
-                 gainfield=gainfields_final, calwt=calwt)
+        groups = _spw_groups(ctx, target_id, phasecal)
+        for spw_sel, cal in groups:
+            gainfields_final = (gainfield_bandpass_apply_final +
+                                [cal] * len(gain_tables_ampphase_for_science_final))
+            if len(groups) == 1:
+                gainfield_by_target[str(target_id)] = list(gainfields_final)
+            else:
+                gainfield_by_target.setdefault(str(target_id), {})[spw_sel] = list(gainfields_final)
+            log.info(f"Applying calibration to: {target_id} (phase calibrator {cal}"
+                     + (f", spws {spw_sel})" if spw_sel else ")"))
+            log.info(f"Gaintables: {gain_tables_to_apply_science_final}")
+            log.info(f"Gainfields: {gainfields_final}")
+            kw = {'spw': spw_sel} if spw_sel else {}
+            applycal(vis=vis,
+                     field=ctx.target_fields_arr[n],
+                     gaintable=gain_tables_to_apply_science_final,
+                     flagbackup=False,
+                     applymode=ctx.cfg.calibrate.science_applymode,
+                     gainfield=gainfields_final, calwt=calwt, **kw)
 
     lists = ctx.apply_lists.setdefault(str(i), {})
     lists['science'] = {'gaintable': list(gain_tables_to_apply_science_final),
@@ -72,3 +84,18 @@ def apply_cal_to_science(ctx, vis, gain_tables_to_apply_science_final,
                                  mode='summary', field='', datacolumn='data')
     record_flags(ctx, f'applycal_science_{i}', summary_cal_after)
     report_flag(summary_cal_after, 'field')
+
+
+def _spw_groups(ctx, target_id, phasecal):
+    """[(spw selection, phase calibrator)] for one target: [('', phasecal)] unless the target uses other phase
+    calibrators in some receiver bands (ctx.phasecal_for_target_band), then one group per calibrator."""
+    by_band = (getattr(ctx, 'phasecal_for_target_band', None) or {}).get(str(target_id)) or {}
+    if phasecal == 'nearest' or not (set(by_band.values()) - {str(phasecal)}):
+        return [('', phasecal)]
+    from ..bands import spw_selection
+    from .ms_info import field_model
+    fm = field_model(ctx)
+    spws_by_cal = {}
+    for band, cal in by_band.items():
+        spws_by_cal.setdefault(str(cal), []).extend(fm.band_spws(band))
+    return [(spw_selection(sorted(spws)), cal) for cal, spws in spws_by_cal.items() if spws]

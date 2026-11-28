@@ -13,6 +13,7 @@ Context fields set here (all ID strings):
     calibrators_all_arr, target_fields_arr, all_fields_arr           lists of ID strings
     all_fields_str                                                   calibrators_all + ',' + target
     phasecal_for_target                                              {target ID: phase calibrator ID}
+    phasecal_for_target_band                                         {target ID: {band: phase calibrator ID}}
     field_model                                                      fm.to_dict()
 """
 from __future__ import annotations
@@ -97,6 +98,8 @@ def apply_field_model(ctx, fm: FieldModel):
     ctx.all_fields_str = ctx.calibrators_all + ',' + ctx.target
     ctx.all_fields_arr = [str(i) for i in sorted(set(fm.calibrator_ids()) | set(fm.ids('target')))]
     ctx.phasecal_for_target = {str(t): str(p) for t, p in fm.phasecal_for_target().items()}
+    ctx.phasecal_for_target_band = {str(t): {b: str(p) for b, p in m.items()}
+                                    for t, m in fm.phasecal_for_target_band().items()}
     return ctx
 
 
@@ -118,6 +121,9 @@ def resolve_fields(ctx, vis):
             msg = f"No phase calibrator assigned to target {t} '{fm.records[t].name}'."
             log.warning(msg)
             ctx.warnings.append(msg)
+    for msg in fm.phasecal_warnings:
+        log.warning(msg)
+        ctx.warnings.append(msg)
     try:
         _log_spw_info(vis)
     except RuntimeError as e:
@@ -128,4 +134,14 @@ def resolve_fields(ctx, vis):
              f"target: {ctx.target} {fm.names('target')}")
     log.info(f"All calibrators: {ctx.calibrators_all}")
     log.info(f"Phase calibrator per target: {ctx.phasecal_for_target}")
+    if phasecal_differs_by_band(ctx):
+        log.info("Phase calibrator per target and band (band switching): " + '; '.join(
+            f"{t}: " + ', '.join(f"{b}->{c}" for b, c in m.items())
+            for t, m in ctx.phasecal_for_target_band.items()))
     return ctx
+
+
+def phasecal_differs_by_band(ctx) -> bool:
+    """True when some target uses another phase calibrator in some band than ctx.phasecal_for_target."""
+    return any(set(m.values()) - {ctx.phasecal_for_target.get(t)}
+               for t, m in (ctx.phasecal_for_target_band or {}).items())

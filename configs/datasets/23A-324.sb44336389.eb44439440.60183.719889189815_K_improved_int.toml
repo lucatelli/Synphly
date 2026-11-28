@@ -1,0 +1,32 @@
+# Synphly config for 23A-324.sb44336389.eb44439440.60183.719889189815 (K band), fluxboot test.
+# Variant with all_solint_short_p = "int".
+# Same as configs/datasets/23A-324.sb44336389.eb44439440.60183.719889189815.toml (the _Sy_v6 run on galnet, all
+# defaults), but with [fluxscale] spectrum_mode = "fluxboot": the spectra of the secondary calibrators are fitted
+# to the per-spw fluxscale fluxes, set as their models, and the amplitude gains re-solved against them.
+# The MS is a copy of .../VLA_A_K/23A-324...815_Sy_v6/23A-324...815_K.ms (void).
+
+[globals]
+experiment_name = "23A-324.sb44336389.eb44439440.60183.719889189815_K_improved_int"           # the MS is <working_directory>/<experiment_name>.ms
+working_directory = "/media/sagauga/void/astronomical-data/LIRGI_Sample_v2/NGC6090/VLA_A_K/23A-324.sb44336389.eb44439440.60183.719889189815_K_improved_int/"
+asdm_file = "/media/sagauga/galnet/astronomical-data/LIRGI_Sample_v2/NGC6090/VLA_A_K/23A-324.sb44336389.eb44439440.60183.719889189815/vla_data/23A-324/observation.60183.73103298611/23A-324.sb44336389.eb44439440.60183.719889189815"                 # used only if the MS does not exist yet
+do_hanning = false
+
+[sources]
+# Comma-separated field NAMES or IDs. Leave empty to take them from the scan intents.
+flux_calibrator = ""
+bandpass_calibrator = ""
+phase_calibrator = ""
+target = ""
+transfer = ""
+reference = ""
+
+[calibrate]
+band = "K"
+# 4th comparison case: phase solutions per integration (6 s after averaging) as prior of the amplitude solves,
+# the closest match to the EVLA pipeline (solint="int" on 1 s data).
+all_solint_short_p = "int"
+
+[fluxscale]
+spectrum_mode = "fluxboot"
+fluxboot_source = "short"
+fluxboot_fitorder = "auto"
