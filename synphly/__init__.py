@@ -1,2 +1,2 @@
-"""Synphly: a CASA pipeline for VLA/EVLA continuum calibration."""
+"""Synphly: a CASA pipeline for EVLA continuum calibration."""
 __version__ = "0.9.1"

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "synphly"
 dynamic = ["version"]
-description = "A CASA pipeline for VLA/EVLA continuum calibration, plotting and basic imaging"
+description = "A CASA pipeline for EVLA continuum calibration, plotting and basic imaging"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy", "scipy", "matplotlib", "astropy", "casatools", "casatasks"]

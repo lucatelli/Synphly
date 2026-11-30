@@ -1,12 +1,13 @@
 cff-version: 1.2.0
 message: "If you use Synphly in your work, please cite it using the metadata below."
 type: software
-title: "Synphly: a CASA pipeline for calibration and imaging of VLA/EVLA data"
+title: "Synphly: a CASA pipeline for continuum calibration and imaging of EVLA data"
 abstract: >-
-  Synphly is a CASA pipeline for standard calibration, plotting and basic
-  imaging of radio interferometric data from the VLA. It was written to
+  Synphly is a CASA pipeline for standard continuum calibration, plotting and
+  basic imaging of radio interferometric data from the VLA. It was written to
   calibrate early EVLA observations, where the official VLA pipeline fails,
-  and can in principle be used for any VLA observation. It runs on modular
+  and can in principle be used for any EVLA observation (data taken after the
+  EVLA upgrade; it does not work on pre-upgrade VLA data). It runs on modular
   CASA (casatools and casatasks) in a standard Python environment, with one
   TOML configuration file per observation.
 authors:

@@ -144,7 +144,7 @@ def cmd_steps(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='synphly',
-                                     description='Synphly: CASA pipeline for VLA continuum calibration.')
+                                     description='Synphly: CASA pipeline for EVLA continuum calibration.')
     from . import __version__
     parser.add_argument('--version', action='version', version=f'synphly {__version__}')
     sub = parser.add_subparsers(dest='command', metavar='COMMAND')
